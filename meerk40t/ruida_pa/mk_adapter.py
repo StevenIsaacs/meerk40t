@@ -19,12 +19,12 @@ mm, so coordinates are divided by 1000 before authoring.
 import threading
 
 # ruida-pa is optional; the plugin refuses to load when it is unavailable.
-from ruidadriver.ruida_driver import RdDriver
+from ruida_pa.ruidadriver.ruida_driver import RdDriver
 
 from meerk40t.core.units import Length
 
 try:
-    from rpalib.rpyc_client import RpcRdDriver
+    from ruida_pa.rpalib.rpyc_client import RpcRdDriver
 except ImportError as e:  # pragma: no cover
     RpcRdDriver = None
     _rpc_import_error = e
@@ -119,17 +119,27 @@ class MKAdapter:
         self._driver.register_error_listener(self._on_error)
         self._driver.register_reply_listener(self._on_reply)
 
+    def _unregister_listeners(self):
+        try:
+            self._driver.unregister_status_listener(self._on_status)
+        except Exception:
+            pass
+        try:
+            self._driver.unregister_error_listener(self._on_error)
+        except Exception:
+            pass
+        try:
+            self._driver.unregister_reply_listener(self._on_reply)
+        except Exception:
+            pass
+
     def open(self):
         """
         (Re)create the underlying driver and open the connection.
 
         Listeners are attached before the session is started (and are
         detached only after the driver is stopped) so the lifecycle is
-        symmetric. Note: the ruida-pa RPC server currently rejects
-        pre-start registration ("No active driver. Call start() first.")
-        until the upstream change requested in
-        dev/prompts/ruida-pa-server-allow-prestart-listener-registration.md
-        lands.
+        symmetric.
         """
         self.close()
         self._driver = self._make_driver()
@@ -153,18 +163,7 @@ class MKAdapter:
                 self._driver.stop()
             except Exception:
                 pass
-            try:
-                self._driver.unregister_status_listener(self._on_status)
-            except Exception:
-                pass
-            try:
-                self._driver.unregister_error_listener(self._on_error)
-            except Exception:
-                pass
-            try:
-                self._driver.unregister_reply_listener(self._on_reply)
-            except Exception:
-                pass
+            self._unregister_listeners()
             if hasattr(self._driver, "close"):
                 self._driver.close()
             self._driver = None

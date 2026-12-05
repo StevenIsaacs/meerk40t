@@ -28,15 +28,45 @@ def plugin(kernel, lifecycle=None):
         _ = kernel.translation
         kernel.register("provider/device/ruida_pa", RuidaPADevice)
         kernel.register(
-            "dev_info/ruida-pa",
+            "dev_info/ruida-pa-driver",
             {
                 "provider": "provider/device/ruida_pa",
                 "friendly_name": _("Ruida Controller (ruida-pa driver)"),
                 "extended_info": _(
                     "Controls Ruida controllers via the ruida-pa GlueScript driver."
                 ),
+                "priority": 1,
+                "family": _("Ruida CO2"),
+                "choices": [
+                    {
+                        "attr": "label",
+                        "default": "ruida_pa",
+                    },
+                    {
+                        "attr": "source",
+                        "default": "co2",
+                    },
+                    {
+                        "attr": "connection_mode",
+                        "default": "auto",
+                    },
+                    {
+                        "attr": "driver_mode",
+                        "default": "direct",
+                    },
+                ],
+            },
+        )
+        kernel.register(
+            "dev_info/ruida-tui",
+            {
+                "provider": "provider/device/ruida_pa",
+                "friendly_name": _("Ruida (TUI)"),
+                "extended_info": _(
+                    "Controls Ruida controllers via the ruida-pa GlueScript driver."
+                ),
                 "priority": 0,
-                "family": _("CO2-Laser"),
+                "family": _("Ruida CO2"),
                 "choices": [
                     {
                         "attr": "label",

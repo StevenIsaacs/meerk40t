@@ -76,11 +76,12 @@ class SelectDevice(wx.Dialog):
             _("Ortur Diode-Laser"): 98,
             _("Longer Diode-Laser"): 97,
             _("Newly CO2-Laser"): 96,
-            _("Generic UV-Laser"): 95,
-            _("Generic CO2-Laser"): 94,
-            _("Generic Fibre-Laser"): 93,
-            _("Generic Diode-Laser"): 92,
-            _("Generic"): 91,
+            _("Ruida CO2"): 95,
+            _("Generic UV-Laser"): 94,
+            _("Generic CO2-Laser"): 93,
+            _("Generic Fibre-Laser"): 92,
+            _("Generic Diode-Laser"): 91,
+            _("Generic"): 90,
         }
         sizer_main.Add(self.tree_devices, 3, wx.EXPAND, 0)
         self.no_msg = (

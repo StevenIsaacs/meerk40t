@@ -450,10 +450,10 @@ class RuidaPADevice(Service, Status):
     @staticmethod
     def _write_rd(filename, rpascript_lines, magic):
         """Encode staged rpascript lines into a swizzled ``.rd`` binary file."""
-        from rpalib.rpa_swizzler import RpaSwizzler
-        from rpalib.ruida_transcoder import RdEncoder
-        from rpascript.encoding import encode_command
-        from rpascript.interpreter import ScriptParser
+        from ruida_pa.rpalib.rpa_swizzler import RpaSwizzler
+        from ruida_pa.rpalib.ruida_transcoder import RdEncoder
+        from ruida_pa.rpascript.encoding import encode_command
+        from ruida_pa.rpascript.interpreter import ScriptParser
 
         parser = ScriptParser()
         enc = RdEncoder()
