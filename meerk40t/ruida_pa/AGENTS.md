@@ -2,13 +2,13 @@ This is an addendum to the primary AGENTS.md located in the MeerK40t project roo
 
 ## Ruida PA Driver (ruida_pa) Development
 - The focus is development of the ruida_pa driver. Because of this it is not necessary to run a complete test suite. Only the tests directly related to the ruida_pa driver are needed.
-- The ruida_pa driver depends upon the ruida-pa package which is an upstream project located in `../../opensource/ruida-pa`. Do not modify files in the `../../opensource/ruida-pa` directory tree. NOTE: At some point in the future the ruida-pa package will be installed from PyPi.
-- The Ruida driver in `meerk40t/ruida` is a prototype and is for reference only. Never modify files in the `meerk40t/ruida` directory tree.
+- The ruida_pa driver depends upon the `ruida-pa` package (upstream). It is not yet installed; when it becomes available, install it via pip or as an editable install in the virtual environment. Do not modify upstream `ruida-pa` sources — file changes as prompts for upstream maintainers instead.
+- The Ruida driver in `/workspace/meerk40t/ruida` is a prototype and is for reference only. Never modify files there.
 - The Ruida driver (ruida_pa) in development is in driver directory located at `meerk40t/ruida_pa`. In the following all files and other directories are relative to the driver directory unless specified differently.
 - All edits must be confined to the driver directory and its subdirectories with the exceptions of ruida_pa specific tests in `test/test_drivers_ruida_pa.py` and the `dev` directory (described below). All additional ruida_pa unit tests are in `test`.
 - Temporary files should be created in `tmp`. The files contained in this directory will be purged regularly.
-- The `dev` directory is a symbolic link to a directory outside the `meerk40t` project tree. Permission is granted to write to this directory and its subdirectories as needed.
-- If changes outside ruida_pa are needed, write a prompt which can passed to the upstream maintainers for either MeerK40t or the ruida-pa package. Save the prompt in `dev/prompts` using a simple but descriptive file name.
+- The `dev` directory is used for development artifacts that live outside version control. It may be a symlink or a regular directory depending on the environment. Permission is granted to write to this directory and its subdirectories as needed.
+- If changes outside ruida_pa are needed, write a prompt which can be passed to the upstream maintainers for either MeerK40t or the ruida-pa package. Save the prompt in `dev/prompts` using a simple but descriptive file name.
 - These files are needed for development and revision control using git:
     - `commit.txt`: To be written to `dev/commit.txt` only when the user requests it (e.g. "Write a new commit.txt"). Changes since the last commit are documented as summary lines in this file. Multiple summary lines are used when more than one issue (i.e. new feature or problem fix) has been resolved in a single commit. NOTE: Each issue should have only one line. Change details are to be written to the testing log (below). Each summary line should be prefixed a word indicating the nature of the change. These are:
         - `feature:` A new feature has been added.
