@@ -81,13 +81,55 @@ class MKAdapter:
                 raise RuntimeError(
                     f"ruida-pa RPC support is unavailable: {_rpc_import_error}"
                 )
-            return RpcRdDriver(
+            driver = RpcRdDriver(
                 host=self.service.rpc_host,
                 port=self.service.rpc_port,
                 token=self.service.rpc_token or None,
                 timeout=self.service.rpc_timeout,
             )
+            self._start_rpyc_event_loop(driver)
+            return driver
         return RdDriver()
+
+    def _start_rpyc_event_loop(self, driver):
+        """Start a background thread that polls the RPyC connection.
+
+        RPyC's ``connect_stream()`` does not auto-start an event loop thread
+        (unlike ``rpyc.utils.classic.connect()`` which does). Without this,
+        incoming callbacks sit in the socket buffer until something triggers a
+        poll — which happens naturally during outgoing RPC calls but not
+        otherwise. This causes status events to appear "buffered" until an
+        outgoing call forces delivery.
+
+        A background thread calling ``conn.poll()`` periodically drains
+        incoming messages and delivers callbacks in real time, matching the
+        responsiveness pattern used by other RPyC clients (e.g. Rayforge).
+        """
+        import logging
+
+        logger = logging.getLogger(__name__)
+        conn = getattr(driver, "_conn", None)
+        if conn is None:
+            logger.warning("RpcRdDriver has no _conn attribute; event loop not started")
+            return
+
+        # Reset the stop flag before starting so the thread doesn't exit
+        # immediately (open() calls close() first, which sets it True).
+        self._listener_stop = False
+
+        def _loop():
+            while not self._listener_stop:
+                try:
+                    import time
+
+                    time.sleep(0.5)
+                    conn.poll()
+                except Exception:
+                    pass
+
+        thread = threading.Thread(target=_loop, daemon=True, name="rpyc-poll")
+        logger.info("Starting RPyC event loop thread on %s", conn)
+        thread.start()
 
     def resolve_start_args(self):
         """
@@ -158,6 +200,9 @@ class MKAdapter:
         self.connected = False
 
     def close(self):
+        # Stop the RPyC event loop before closing the driver so the poll
+        # thread exits cleanly instead of trying to access a closed socket.
+        self._listener_stop = True
         if self._driver is not None:
             try:
                 self._driver.stop()
@@ -231,22 +276,24 @@ class MKAdapter:
         return None
 
     def _interface_label(self):
-        """Return the display label ("USB"/"UDP"/"TCP") for the active link."""
-        transport = self.transport_type or self._transport_from_status()
+        """Return the display label ("USB"/"UDP"/"TCP") for the active link.
+
+        Prioritizes the driver's live ``current_status`` (which reflects the
+        actual connection) over ``transport_type`` which is set by TRANSPORT
+        events that only indicate what type of connection is being tried or
+        available — not necessarily connected.
+
+        When no transport information is available, returns "UNKNOWN" rather
+        than guessing from service settings.
+        """
+        transport = self._transport_from_status()
         if transport is None:
-            mode = getattr(self.service, "connection_mode", "auto")
-            if mode == "usb":
-                transport = "usb"
-            elif mode == "network":
-                transport = getattr(self.service, "network_protocol", "udp")
-            else:
-                # Auto: the driver prefers USB, then the network host.
-                transport = (
-                    "usb"
-                    if getattr(self.service, "usb_device", "")
-                    else getattr(self.service, "network_protocol", "udp")
-                )
-        return str(transport).upper() if transport else None
+            # Fallback to the last known transport type (from a TRANSPORT
+            # event) when the driver has not yet reported its status.
+            transport = self.transport_type
+        if transport is None:
+            return "UNKNOWN"
+        return str(transport).upper()
 
     def _connected_label(self):
         label = self._interface_label()
@@ -274,13 +321,14 @@ class MKAdapter:
             self._emit_connected()
         elif name in ("DISCONNECTED", "TERMINATED"):
             self.connected = False
-            self.transport_type = None
             self._status_out("Disconnected")
             service.signal("pipe;usb_status", "Disconnected")
         elif name in _TRANSPORT_EVENTS:
+            # Transport events indicate which type of connection is being
+            # tried or available — not that it is actually connected.
             self.transport_type = _TRANSPORT_EVENTS[name]
-            self.connected = True
-            self._emit_connected()
+            if self.connected:
+                self._emit_connected()
 
     def _handle_status_dict(self, status):
         service = self.service

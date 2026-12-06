@@ -246,6 +246,18 @@ class TestMockAdapter(unittest.TestCase):
 
     def test_12_transport_event_sets_interface(self):
         self.adapter._handle_status_event("TRANSPORT_USB")
+        # Transport events set the interface type but do NOT indicate a
+        # connection is active — connected status remains "Disconnected"
+        # until a CONNECTED event arrives.
+        self.assertFalse(self.adapter.connected)
+        self.assertEqual(self.adapter.transport_type, "usb")
+        self.assertEqual(self.adapter.connected_status(), "Disconnected")
+
+    def test_12_transport_event_followed_by_connected(self):
+        """A transport event sets the interface; CONNECTED then shows it."""
+        self.adapter._handle_status_event("TRANSPORT_USB")
+        self.assertFalse(self.adapter.connected)
+        self.adapter._handle_status_event("CONNECTED")
         self.assertTrue(self.adapter.connected)
         self.assertEqual(self.adapter.connected_status(), "Connected (USB)")
 
@@ -258,11 +270,11 @@ class TestMockAdapter(unittest.TestCase):
         self.assertEqual(self.adapter.connected_status(), "Connected (TCP)")
 
     def test_12_interface_fallback_from_settings(self):
+        # _interface_label no longer guesses from service settings when
+        # transport is unknown — it returns "UNKNOWN" instead.
+        self.assertEqual(self.adapter._interface_label(), "UNKNOWN")
         self.service.connection_mode = "usb"
-        self.assertEqual(self.adapter._interface_label(), "USB")
-        self.service.connection_mode = "network"
-        self.service.network_protocol = "tcp"
-        self.assertEqual(self.adapter._interface_label(), "TCP")
+        self.assertEqual(self.adapter._interface_label(), "UNKNOWN")
 
     def test_06_dwell_and_add_delay(self):
         self.adapter.write_header([])
