@@ -69,7 +69,7 @@ class GlueScriptLoader:
 
     @staticmethod
     def load(kernel, service, pathname, **kwargs):
-        from ruidadriver.rd_gluescript import GlueScript
+        from ruida_pa.rpascript.gluescript import GlueScript
 
         with open(pathname, "r", encoding="utf-8") as f:
             text = f.read()
