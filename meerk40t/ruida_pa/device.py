@@ -556,38 +556,22 @@ class RuidaPADevice(Service, Status):
     def realize(self, origin=None, *args):
         if origin is not None and origin != self.path:
             return
-        corner = self.setting(str, "home_corner")
-        home_dx = 0
-        home_dy = 0
-        if corner == "auto":
-            pass
-        elif corner == "top-left":
-            home_dx = 1 if self.flip_x else 0
-            home_dy = 1 if self.flip_y else 0
-        elif corner == "top-right":
-            home_dx = 0 if self.flip_x else 1
-            home_dy = 1 if self.flip_y else 0
-        elif corner == "bottom-left":
-            home_dx = 1 if self.flip_x else 0
-            home_dy = 0 if self.flip_y else 1
-        elif corner == "bottom-right":
-            home_dx = 0 if self.flip_x else 1
-            home_dy = 0 if self.flip_y else 1
-        elif corner == "center":
-            home_dx = 0.5
-            home_dy = 0.5
+        # The GUI always displays (0,0) at top-left. The scene<->Ruida mapping
+        # is handled by the adapter's dedicated transform methods (selected by
+        # home_corner), so the View stays a top-left identity here — scale and
+        # margins only — to avoid double compensation.
         self.view.set_dims(self.bedwidth, self.bedheight)
         self.view.set_margins(self.user_margin_x, self.user_margin_y)
         self.view.transform(
             user_scale_x=self.scale_x,
             user_scale_y=self.scale_y,
-            flip_x=self.flip_x,
-            flip_y=self.flip_y,
-            swap_xy=self.swap_xy,
-            origin_x=home_dx,
-            origin_y=home_dy,
         )
         self.signal("view;realized")
+        # Re-select the adapter's scene<->native transform pair whenever the
+        # home_corner (or related) settings change.
+        adapter = getattr(self.driver, "adapter", None)
+        if adapter is not None and hasattr(adapter, "_select_transforms"):
+            adapter._select_transforms()
 
     def _global_units(self):
         return self.kernel.root.setting(str, "units_name", "mm")
@@ -608,7 +592,7 @@ class RuidaPADevice(Service, Status):
                 changed.append(attr)
         if signal:
             for attr in changed:
-                self.signal(attr, getattr(self, attr))
+                self.signal(attr, getattr(self, attr), self)
 
     @signal_listener("units")
     def on_units_changed(self, origin, *args):

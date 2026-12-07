@@ -67,7 +67,7 @@ class RuidaPADriver(Parameters):
         """
         Called by the adapter when a status position update arrives.
         """
-        if not self._signal_updates:
+        if not self.service.setting(bool, "signal_updates", True):
             return
         current = self.service.current
         self.service.signal(
@@ -248,11 +248,16 @@ class RuidaPADriver(Parameters):
         self.adapter.focus_z()
 
     def home(self):
-        self.adapter.home()
+        # MeerK40t logical home is scene (0,0); the adapter transform maps it
+        # to the machine's home-corner-relative origin (e.g. Ruida W,0 for a
+        # top-right machine).
+        self.move_abs(0, 0)
 
     def physical_home(self):
-        self.adapter.home()
-        # self.adapter.home_z()
+        # The navigation "Home" button routes here (has_endstops is True). It
+        # must land on the MeerK40t home (0,0), not the mechanical endstop
+        # position (Ruida 0,0).
+        self.move_abs(0, 0)
         self.events("Idle")
 
     def rapid_mode(self):

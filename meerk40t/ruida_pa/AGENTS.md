@@ -16,6 +16,7 @@ This is an addendum to the primary AGENTS.md located in the MeerK40t project roo
         - `fix:` A problem has been fixed.
     - `PR.md`: To be written to `dev/PR.md` only when the user requests it. This file contains a description of changes in a PR to be submitted to the upstream MeerK40t project.
     - `iteration.txt`: This file contains the development iteration number (`<iteration>`) and is maintained as `dev/iteration.txt`. This file contains the current development iteration number. If this file does not exist initialize it to "1". The iteration number is incremented AFTER writing a new `PR.md` (e.g. "1" is incremented to "2").
+    - Development plans are maintained in  `dev/plans` and are named as needed to help identify which problem or feature the plan has been written to address.
     - Development logs are maintained in `dev/logs` and have names formatted as `ruida_pa-dev-<iteration>.md`. A new development log is started when the iteration number is incremented. Each issue is documented within a different section named for the issue being described and contains the following subsections:
         - **Problem**: Describes the issue being documented. This can be a problem needing a fix or a new feature.
         - **Solution**: Describes the solution(s) needed to resolve the problem.

@@ -71,6 +71,134 @@ class MKAdapter:
         self.bed_x = None
         self.bed_y = None
 
+        # Bed dimensions in MeerK40t native units (µm). Seeded from the device
+        # settings and replaced by the controller-reported BED_SIZE_X/Y when
+        # they arrive. The scene<->native transforms read these at call time.
+        self._bed_x_um = self._service_bed_width_um()
+        self._bed_y_um = self._service_bed_height_um()
+
+        # Select the scene<->native transform pair for the current home_corner.
+        self._select_transforms()
+
+    # ------------------------------------------------------------------ #
+    # Coordinate transforms (scene <-> Ruida native)
+    # ------------------------------------------------------------------ #
+
+    def _service_bed_width_um(self):
+        width = getattr(self.service, "bedwidth", None)
+        if width is None:
+            return 0.0
+        try:
+            return Length(width).um
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _service_bed_height_um(self):
+        height = getattr(self.service, "bedheight", None)
+        if height is None:
+            return 0.0
+        try:
+            return Length(height).um
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _home_corner(self):
+        setting = getattr(self.service, "setting", None)
+        if setting is not None:
+            try:
+                return setting(str, "home_corner", "auto")
+            except Exception:
+                pass
+        return getattr(self.service, "home_corner", "auto")
+
+    # scene -> native (point), µm -> µm
+    def _to_native_top_left(self, x, y):
+        return x, y
+
+    def _to_native_top_right(self, x, y):
+        return self._bed_x_um - x, y
+
+    def _to_native_bottom_left(self, x, y):
+        return x, self._bed_y_um - y
+
+    def _to_native_bottom_right(self, x, y):
+        return self._bed_x_um - x, self._bed_y_um - y
+
+    def _to_native_center(self, x, y):
+        return x - self._bed_x_um / 2.0, y - self._bed_y_um / 2.0
+
+    # scene -> native (vector), µm -> µm
+    def _delta_top_left(self, dx, dy):
+        return dx, dy
+
+    def _delta_top_right(self, dx, dy):
+        return -dx, dy
+
+    def _delta_bottom_left(self, dx, dy):
+        return dx, -dy
+
+    def _delta_bottom_right(self, dx, dy):
+        return -dx, -dy
+
+    def _delta_center(self, dx, dy):
+        return dx, dy
+
+    # native -> scene (point), µm -> µm
+    def _from_native_top_left(self, x, y):
+        return x, y
+
+    def _from_native_top_right(self, x, y):
+        return self._bed_x_um - x, y
+
+    def _from_native_bottom_left(self, x, y):
+        return x, self._bed_y_um - y
+
+    def _from_native_bottom_right(self, x, y):
+        return self._bed_x_um - x, self._bed_y_um - y
+
+    def _from_native_center(self, x, y):
+        return x + self._bed_x_um / 2.0, y + self._bed_y_um / 2.0
+
+    def _select_transforms(self):
+        """Bind the active scene<->native transform pair for ``home_corner``.
+
+        Selected once at connection time (and re-bound when ``home_corner``
+        changes) so the hot path is a plain method call without branching.
+        """
+        transforms = {
+            "top-left": (
+                "_to_native_top_left",
+                "_delta_top_left",
+                "_from_native_top_left",
+            ),
+            "top-right": (
+                "_to_native_top_right",
+                "_delta_top_right",
+                "_from_native_top_right",
+            ),
+            "bottom-left": (
+                "_to_native_bottom_left",
+                "_delta_bottom_left",
+                "_from_native_bottom_left",
+            ),
+            "bottom-right": (
+                "_to_native_bottom_right",
+                "_delta_bottom_right",
+                "_from_native_bottom_right",
+            ),
+            "center": ("_to_native_center", "_delta_center", "_from_native_center"),
+            "auto": (
+                "_to_native_top_left",
+                "_delta_top_left",
+                "_from_native_top_left",
+            ),
+        }
+        corner = self._home_corner()
+        to_name, delta_name, from_name = transforms.get(corner, transforms["auto"])
+        self._to_native = getattr(self, to_name)
+        self._to_native_delta = getattr(self, delta_name)
+        self._from_native = getattr(self, from_name)
+
     # ------------------------------------------------------------------ #
     # Connection lifecycle
     # ------------------------------------------------------------------ #
@@ -186,13 +314,19 @@ class MKAdapter:
         self.close()
         self._driver = self._make_driver()
         self._register_listeners()
-        return self._driver_start()
+        result = self._driver_start()
+        self._select_transforms()
+        self._apply_current_status()
+        return result
 
     def start(self):
         """Start the connection using current service settings."""
         if self._driver is None:
             return self.open()
-        return self._driver_start()
+        result = self._driver_start()
+        self._select_transforms()
+        self._apply_current_status()
+        return result
 
     def stop(self):
         if self._driver is not None:
@@ -312,12 +446,32 @@ class MKAdapter:
         self._status_out(text)
         self.service.signal("pipe;usb_status", text)
 
+    def _apply_current_status(self):
+        """Populate controller state from the driver's ``current_status`` snapshot.
+
+        Called when a connection is established so bed dimensions, position,
+        card id, and other fields are reflected immediately without waiting for
+        individual status events.
+        """
+        if self._driver is None:
+            return
+        try:
+            status = self._driver.current_status
+            if callable(status):
+                status = status()
+        except Exception:
+            return
+        if not isinstance(status, dict):
+            return
+        self._handle_status_dict(status)
+
     def _handle_status_event(self, name):
         if name is None:
             return
         service = self.service
         if name in ("CONNECTED", "RECONNECTED"):
             self.connected = True
+            self._apply_current_status()
             self._emit_connected()
         elif name in ("DISCONNECTED", "TERMINATED"):
             self.connected = False
@@ -333,27 +487,34 @@ class MKAdapter:
     def _handle_status_dict(self, status):
         service = self.service
         driver = getattr(service, "driver", None)
+        position_changed = False
         if "POSITION_X" in status:
             value = status["POSITION_X"]
-            self.native_x = float(value[0]) * 1000.0
+            x_um = float(value[0]) * 1000.0
+            self.native_x, _ = self._from_native(x_um, 0.0)
             if driver:
                 driver.native_x = self.native_x
+            position_changed = True
         if "POSITION_Y" in status:
             value = status["POSITION_Y"]
-            self.native_y = float(value[0]) * 1000.0
+            y_um = float(value[0]) * 1000.0
+            _, self.native_y = self._from_native(0.0, y_um)
             if driver:
                 driver.native_y = self.native_y
-        if "POSITION_X" in status or "POSITION_Y" in status:
+            position_changed = True
+        if position_changed:
             if driver is not None and hasattr(driver, "position_updated"):
                 driver.position_updated()
         if "BED_SIZE_X" in status:
             self.bed_x = float(status["BED_SIZE_X"][0])
+            self._bed_x_um = self.bed_x * 1000.0
             service.bedwidth = Length(f"{self.bed_x:.1f}mm")
-            service.signal("bedwidth", service.bedwidth)
+            service.signal("bedwidth", service.bedwidth, service)
         if "BED_SIZE_Y" in status:
             self.bed_y = float(status["BED_SIZE_Y"][0])
+            self._bed_y_um = self.bed_y * 1000.0
             service.bedheight = Length(f"{self.bed_y:.1f}mm")
-            service.signal("bedheight", service.bedheight)
+            service.signal("bedheight", service.bedheight, service)
         if "MACHINE_STATUS_JOB_RUNNING" in status:
             running = bool(status["MACHINE_STATUS_JOB_RUNNING"])
             if running != self.job_running:
@@ -426,11 +587,13 @@ class MKAdapter:
 
     def mark(self, x, y):
         """Cut to absolute position (µm) — a laser-on move."""
-        self._driver.cut_xy_to(x / 1000.0, y / 1000.0)
+        nx, ny = self._to_native(x, y)
+        self._driver.cut_xy_to(nx / 1000.0, ny / 1000.0)
 
     def jump(self, x, y):
         """Move (laser off) to absolute position (µm)."""
-        self._driver.move_xy_to(x / 1000.0, y / 1000.0)
+        nx, ny = self._to_native(x, y)
+        self._driver.move_xy_to(nx / 1000.0, ny / 1000.0)
 
     def write_tail(self):
         """
@@ -476,10 +639,12 @@ class MKAdapter:
         self._driver.stop_job()
 
     def jog_xy_to(self, x, y):
-        self._driver.jog_xy_to(x / 1000.0, y / 1000.0)
+        nx, ny = self._to_native(x, y)
+        self._driver.jog_xy_to(nx / 1000.0, ny / 1000.0)
 
     def jog_xy_rel(self, dx, dy):
-        self._driver.jog_xy_rel(dy / 1000.0, dx / 1000.0)
+        ndx, ndy = self._to_native_delta(dx, dy)
+        self._driver.jog_xy_rel(ndx / 1000.0, ndy / 1000.0)
 
     # ------------------------------------------------------------------ #
     # Offline .rd export (no session required)

@@ -100,6 +100,25 @@ class StrictDriver:
         self.order.append("close")
 
 
+class RecordingDriver:
+    """Records coordinate-bearing calls made through the adapter."""
+
+    def __init__(self):
+        self.calls = []
+
+    def cut_xy_to(self, x, y):
+        self.calls.append(("cut_xy_to", x, y))
+
+    def move_xy_to(self, x, y):
+        self.calls.append(("move_xy_to", x, y))
+
+    def jog_xy_to(self, x, y):
+        self.calls.append(("jog_xy_to", x, y))
+
+    def jog_xy_rel(self, dx, dy):
+        self.calls.append(("jog_xy_rel", dx, dy))
+
+
 class TestMockAdapter(unittest.TestCase):
     def setUp(self):
         from meerk40t.ruida_pa.mk_adapter import MKAdapter
@@ -769,6 +788,153 @@ class TestConnectionPanelApply(unittest.TestCase):
         self.assertEqual(self.service.commands, ["disconnect", "connect"])
         self.assertEqual(self.service.network_host, "192.168.1.50")
         self.assertEqual(self.service.driver_mode, "direct")
+
+
+class TestCoordinateTransforms(unittest.TestCase):
+    """Scene<->native coordinate transforms selected by home_corner."""
+
+    W = 609600.0  # 24in in µm
+    H = 406400.0  # 16in in µm
+
+    def setUp(self):
+        from meerk40t.ruida_pa.mk_adapter import MKAdapter
+
+        self.service = FakeService()
+        self.adapter = MKAdapter(self.service)
+
+    def _set_corner(self, corner):
+        self.service.home_corner = corner
+        self.adapter._bed_x_um = self.W
+        self.adapter._bed_y_um = self.H
+        self.adapter._select_transforms()
+
+    def test_top_left_identity(self):
+        self._set_corner("top-left")
+        self.assertEqual(self.adapter._to_native(1000.0, 2000.0), (1000.0, 2000.0))
+        self.assertEqual(self.adapter._to_native_delta(300.0, -400.0), (300.0, -400.0))
+        self.assertEqual(self.adapter._from_native(1000.0, 2000.0), (1000.0, 2000.0))
+
+    def test_top_right_flips_x(self):
+        self._set_corner("top-right")
+        self.assertEqual(self.adapter._to_native(0.0, 0.0), (self.W, 0.0))
+        self.assertEqual(self.adapter._to_native(self.W, self.H), (0.0, self.H))
+        self.assertEqual(self.adapter._to_native_delta(300.0, -400.0), (-300.0, -400.0))
+        self.assertEqual(self.adapter._from_native(self.W, 0.0), (0.0, 0.0))
+
+    def test_bottom_left_flips_y(self):
+        self._set_corner("bottom-left")
+        self.assertEqual(self.adapter._to_native(0.0, 0.0), (0.0, self.H))
+        self.assertEqual(self.adapter._to_native_delta(300.0, -400.0), (300.0, 400.0))
+        self.assertEqual(self.adapter._from_native(0.0, self.H), (0.0, 0.0))
+
+    def test_bottom_right_flips_both(self):
+        self._set_corner("bottom-right")
+        self.assertEqual(self.adapter._to_native(0.0, 0.0), (self.W, self.H))
+        self.assertEqual(self.adapter._to_native_delta(300.0, -400.0), (-300.0, 400.0))
+
+    def test_round_trip_all_corners(self):
+        points = [(0.0, 0.0), (1000.0, 2000.0), (self.W, self.H), (12345.6, 6789.1)]
+        for corner in ("top-left", "top-right", "bottom-left", "bottom-right"):
+            self._set_corner(corner)
+            for px, py in points:
+                nx, ny = self.adapter._to_native(px, py)
+                rx, ry = self.adapter._from_native(nx, ny)
+                self.assertAlmostEqual(rx, px, places=3, msg=f"{corner} x")
+                self.assertAlmostEqual(ry, py, places=3, msg=f"{corner} y")
+
+    def test_jog_xy_rel_not_swapped(self):
+        self._set_corner("top-left")
+        rec = RecordingDriver()
+        self.adapter._driver = rec
+        self.adapter.jog_xy_rel(1000.0, -2000.0)
+        self.assertEqual(rec.calls[-1], ("jog_xy_rel", 1.0, -2.0))
+
+    def test_jog_xy_rel_top_right_flips_x(self):
+        self._set_corner("top-right")
+        rec = RecordingDriver()
+        self.adapter._driver = rec
+        self.adapter.jog_xy_rel(1000.0, -2000.0)
+        self.assertEqual(rec.calls[-1], ("jog_xy_rel", -1.0, -2.0))
+
+    def test_mark_applies_transform(self):
+        self._set_corner("top-right")
+        rec = RecordingDriver()
+        self.adapter._driver = rec
+        self.adapter.mark(1000.0, 2000.0)
+        self.assertEqual(rec.calls[-1], ("cut_xy_to", (self.W - 1000.0) / 1000.0, 2.0))
+
+    def test_status_position_top_right(self):
+        self._set_corner("top-right")
+        self.adapter._handle_status_dict(
+            {"POSITION_X": (self.W / 1000.0, "mm"), "POSITION_Y": (0.0, "mm")}
+        )
+        self.assertEqual(self.adapter.native_x, 0.0)
+        self.assertEqual(self.adapter.native_y, 0.0)
+
+    def test_apply_current_status_populates(self):
+        class FakeDriver:
+            current_status = {
+                "BED_SIZE_X": (1000.0, "mm"),
+                "BED_SIZE_Y": (800.0, "mm"),
+                "CARD_ID": ("CARD", "ABC123"),
+            }
+
+        self.adapter._driver = FakeDriver()
+        self.adapter._apply_current_status()
+        self.assertEqual(self.adapter.bed_x, 1000.0)
+        self.assertEqual(self.adapter.bed_y, 800.0)
+        self.assertEqual(self.adapter.card_id, "ABC123")
+        self.assertEqual(self.adapter._bed_x_um, 1000000.0)
+        self.assertEqual(self.adapter._bed_y_um, 800000.0)
+
+
+class TestHomeMapping(unittest.TestCase):
+    """Home lands on MeerK40t (0,0) -> Ruida (W,0) for a top-right machine."""
+
+    def _boot(self):
+        kernel = bootstrap.bootstrap(plugins=[self._ruida_pa_plugin()])
+        kernel.console("service device start -i ruida_pa 0\n")
+        return kernel, kernel.device
+
+    def test_home_moves_to_scene_origin(self):
+        kernel, device = self._boot()
+        try:
+            driver = device.driver
+            device.home_corner = "top-right"
+            driver.adapter._bed_x_um = 609600.0
+            driver.adapter._bed_y_um = 406400.0
+            driver.adapter._select_transforms()
+
+            rec = RecordingDriver()
+            driver.adapter._driver = rec
+
+            driver.home()
+            self.assertEqual(rec.calls[-1], ("jog_xy_to", 609.6, 0.0))
+        finally:
+            kernel()
+
+    def test_physical_home_moves_to_scene_origin(self):
+        kernel, device = self._boot()
+        try:
+            driver = device.driver
+            device.home_corner = "top-right"
+            driver.adapter._bed_x_um = 609600.0
+            driver.adapter._bed_y_um = 406400.0
+            driver.adapter._select_transforms()
+
+            rec = RecordingDriver()
+            driver.adapter._driver = rec
+
+            driver.physical_home()
+            self.assertEqual(rec.calls[-1], ("jog_xy_to", 609.6, 0.0))
+        finally:
+            kernel()
+
+    @staticmethod
+    def _ruida_pa_plugin():
+        from meerk40t.ruida_pa import plugin as ruida_pa_driver
+
+        return ruida_pa_driver.plugin
 
 
 if __name__ == "__main__":
