@@ -937,5 +937,40 @@ class TestHomeMapping(unittest.TestCase):
         return ruida_pa_driver.plugin
 
 
+class TestConnectedReadsStatusOnce(unittest.TestCase):
+    """A single CONNECTED status event reads current_status exactly once."""
+
+    def test_connected_reads_current_status_once(self):
+        from meerk40t.ruida_pa.mk_adapter import MKAdapter
+
+        service = FakeService()
+        adapter = MKAdapter(service)
+
+        class FakeDriver:
+            def __init__(self):
+                self.reads = 0
+
+            @property
+            def current_status(self):
+                self.reads += 1
+                return {
+                    "TRANSPORT": "TRANSPORT_TCP",
+                    "CARD_ID": ("CARD", "ABC123"),
+                    "BED_SIZE_X": (1000.0, "mm"),
+                    "BED_SIZE_Y": (800.0, "mm"),
+                }
+
+        fake = FakeDriver()
+        adapter._driver = fake
+
+        adapter._handle_status_event("CONNECTED")
+
+        self.assertEqual(fake.reads, 1)
+        self.assertTrue(adapter.connected)
+        self.assertEqual(adapter.card_id, "ABC123")
+        self.assertEqual(adapter.bed_x, 1000.0)
+        self.assertIn(("pipe;usb_status", "Connected (TCP)"), service.signals)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,8 +1,9 @@
 This is an addendum to the primary AGENTS.md located in the MeerK40t project root and is specific to the ruida_pa driver.
 
+**IMPORTANT:** You are running inside a Docker container. The Python virtual environment `.venv` was created outside the container and therefore may have some packages which do not match the packages installed in the container. Do not modify the `.venv` Python virtual environment. If it is necessary to run tests, provide instructions for the user to do so outside the container.
 ## Ruida PA Driver (ruida_pa) Development
 - The focus is development of the ruida_pa driver. Because of this it is not necessary to run a complete test suite. Only the tests directly related to the ruida_pa driver are needed.
-- The ruida_pa driver depends upon the `ruida-pa` package (upstream). It is not yet installed; when it becomes available, install it via pip or as an editable install in the virtual environment. Do not modify upstream `ruida-pa` sources — file changes as prompts for upstream maintainers instead.
+- The ruida_pa driver depends upon the `ruida-pa` package (upstream). Do not modify upstream `ruida-pa` sources — file changes as prompts for upstream maintainers instead.
 - The Ruida driver in `/workspace/meerk40t/ruida` is a prototype and is for reference only. Never modify files there.
 - The Ruida driver (ruida_pa) in development is in driver directory located at `meerk40t/ruida_pa`. In the following all files and other directories are relative to the driver directory unless specified differently.
 - All edits must be confined to the driver directory and its subdirectories with the exceptions of ruida_pa specific tests in `test/test_drivers_ruida_pa.py` and the `dev` directory (described below). All additional ruida_pa unit tests are in `test`.

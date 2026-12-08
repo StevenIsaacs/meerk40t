@@ -376,14 +376,13 @@ class MKAdapter:
             name = event
         self._handle_status_event(name)
 
-    def _transport_from_status(self):
-        """
-        Read the active transport from the underlying driver's
-        ``current_status`` snapshot.
+    def _read_current_status(self):
+        """Return the driver's ``current_status`` snapshot as a local dict.
 
-        ruida-pa does not yet include the transport in ``current_status``; this
-        returns ``None`` until the upstream change requested in
-        ``dev/prompts/ruida-pa-transport-in-current-status.md`` lands.
+        ``current_status`` is a plain dict on the direct driver and a property
+        returning a local dict (via ``obtain``) on the RPC driver; both are
+        read the same way here. Returns ``None`` when the driver is absent or
+        the read fails so callers can fall back gracefully.
         """
         if self._driver is None:
             return None
@@ -393,6 +392,18 @@ class MKAdapter:
                 status = status()
         except Exception:
             return None
+        if not isinstance(status, dict):
+            return None
+        return status
+
+    def _transport_from_status(self, status=None):
+        """Return the transport name ("usb"/"tcp"/"udp") from a status snapshot.
+
+        Parses the ``TRANSPORT`` field of the given snapshot. When ``status``
+        is ``None`` the driver's ``current_status`` is read fresh.
+        """
+        if status is None:
+            status = self._read_current_status()
         if not isinstance(status, dict):
             return None
         value = status.get("TRANSPORT")
@@ -409,7 +420,7 @@ class MKAdapter:
             return "udp"
         return None
 
-    def _interface_label(self):
+    def _interface_label(self, status=None):
         """Return the display label ("USB"/"UDP"/"TCP") for the active link.
 
         Prioritizes the driver's live ``current_status`` (which reflects the
@@ -420,7 +431,7 @@ class MKAdapter:
         When no transport information is available, returns "UNKNOWN" rather
         than guessing from service settings.
         """
-        transport = self._transport_from_status()
+        transport = self._transport_from_status(status)
         if transport is None:
             # Fallback to the last known transport type (from a TRANSPORT
             # event) when the driver has not yet reported its status.
@@ -429,8 +440,8 @@ class MKAdapter:
             return "UNKNOWN"
         return str(transport).upper()
 
-    def _connected_label(self):
-        label = self._interface_label()
+    def _connected_label(self, status=None):
+        label = self._interface_label(status)
         return f"Connected ({label})" if label else "Connected"
 
     def connected_status(self):
@@ -441,8 +452,8 @@ class MKAdapter:
         """
         return self._connected_label() if self.connected else "Disconnected"
 
-    def _emit_connected(self):
-        text = self._connected_label()
+    def _emit_connected(self, status=None):
+        text = self._connected_label(status)
         self._status_out(text)
         self.service.signal("pipe;usb_status", text)
 
@@ -451,19 +462,16 @@ class MKAdapter:
 
         Called when a connection is established so bed dimensions, position,
         card id, and other fields are reflected immediately without waiting for
-        individual status events.
+        individual status events. Returns the snapshot (or ``None``) so callers
+        can reuse it without re-reading from the driver.
         """
         if self._driver is None:
-            return
-        try:
-            status = self._driver.current_status
-            if callable(status):
-                status = status()
-        except Exception:
-            return
+            return None
+        status = self._read_current_status()
         if not isinstance(status, dict):
-            return
+            return None
         self._handle_status_dict(status)
+        return status
 
     def _handle_status_event(self, name):
         if name is None:
@@ -471,8 +479,8 @@ class MKAdapter:
         service = self.service
         if name in ("CONNECTED", "RECONNECTED"):
             self.connected = True
-            self._apply_current_status()
-            self._emit_connected()
+            status = self._apply_current_status()
+            self._emit_connected(status)
         elif name in ("DISCONNECTED", "TERMINATED"):
             self.connected = False
             self._status_out("Disconnected")
@@ -522,7 +530,7 @@ class MKAdapter:
             self.job_running = running
         if "CARD_ID" in status:
             self.card_id = status["CARD_ID"][1]
-            service.signal("pipe;usb_status", self._connected_label())
+            service.signal("pipe;usb_status", self._connected_label(status))
 
     # ------------------------------------------------------------------ #
     # Job authoring (RDJob → GlueScript mapping, plan §2)
