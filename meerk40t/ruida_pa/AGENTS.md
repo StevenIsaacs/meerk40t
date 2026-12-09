@@ -4,6 +4,7 @@ This is an addendum to the primary AGENTS.md located in the MeerK40t project roo
 ## Ruida PA Driver (ruida_pa) Development
 - The focus is development of the ruida_pa driver. Because of this it is not necessary to run a complete test suite. Only the tests directly related to the ruida_pa driver are needed.
 - The ruida_pa driver depends upon the `ruida-pa` package (upstream). Do not modify upstream `ruida-pa` sources — file changes as prompts for upstream maintainers instead.
+- The ruida-pa package integration and other guides are available at: https://github.com/StevenIsaacs/ruida-pa/tree/restructure/docs/guides
 - The Ruida driver in `/workspace/meerk40t/ruida` is a prototype and is for reference only. Never modify files there.
 - The Ruida driver (ruida_pa) in development is in driver directory located at `meerk40t/ruida_pa`. In the following all files and other directories are relative to the driver directory unless specified differently.
 - All edits must be confined to the driver directory and its subdirectories with the exceptions of ruida_pa specific tests in `test/test_drivers_ruida_pa.py` and the `dev` directory (described below). All additional ruida_pa unit tests are in `test`.
