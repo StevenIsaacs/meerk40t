@@ -10,7 +10,6 @@ from meerk40t.core.view import View
 from meerk40t.device.devicechoices import get_effect_choices, get_operation_choices
 from meerk40t.kernel import CommandSyntaxError, Service, signal_listener
 
-from ..core.laserjob import LaserJob
 from ..core.spoolers import Spooler
 from ..core.units import Length, uM_PER_INCH
 from ..device.mixins import Status
@@ -438,12 +437,8 @@ class RuidaPADevice(Service, Status):
                 if magic == -1:
                     magic = self.magic
                 driver = RuidaPADriver(self)
-                job = LaserJob(filename, list(data.plan), driver=driver)
                 script = driver.adapter.stage_script(list(data.plan))
                 self._write_rd(filename, script, magic)
-                driver.job_start(job)
-                job.execute()
-                driver.job_finish(job)
             except (PermissionError, OSError):
                 channel(_("Could not save: {filename}").format(filename=filename))
 

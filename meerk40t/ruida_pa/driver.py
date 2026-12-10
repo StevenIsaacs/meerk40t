@@ -115,6 +115,11 @@ class RuidaPADriver(Parameters):
         self.queue.append(plot)
 
     def plot_start(self):
+        if self.adapter.job_running:
+            self.queue.clear()
+            self._set_queue_status(0, 0)
+            self.events("Job Running")
+            return False
         self.events("Plotting")
         self._signal_updates = self.service.setting(bool, "signal_updates", True)
         self.adapter.write_header(self.queue)
@@ -184,7 +189,7 @@ class RuidaPADriver(Parameters):
                 start = q.start
                 self._move(start[0], start[1], cut=True)
             elif isinstance(q, DwellCut):
-                self.adapter.dwell(q.dwell_time)
+                self.adapter.pierce(q.dwell_time)
             elif isinstance(q, (InputCut, OutputCut)):
                 pass
             elif isinstance(q, PlotCut):
@@ -306,7 +311,7 @@ class RuidaPADriver(Parameters):
         self.service.signal("pause")
 
     def dwell(self, time_in_ms):
-        self.adapter.dwell(time_in_ms)
+        self.adapter.pierce(time_in_ms)
 
     def set_abort(self):
         self._aborting = True

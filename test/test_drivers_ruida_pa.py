@@ -39,6 +39,7 @@ class FakeService:
     enable_power_scaling = False
     power_floor = 8.0
     default_power = 20.0
+    interpolate = 500
     label = "ruida_pa"
     safe_label = "ruida_pa"
     connected = False
@@ -64,15 +65,15 @@ class FakeCut:
 
 
 class StrictDriver:
-    """Driver enforcing the ruida-pa server contract: start before listeners."""
+    """Driver enforcing the ruida-pa server contract: connect before listeners."""
 
     def __init__(self):
-        self.started = False
+        self.connected = False
         self.order = []
 
-    def start(self, **kwargs):
-        self.started = True
-        self.order.append("start")
+    def connect(self, **kwargs):
+        self.connected = True
+        self.order.append("connect")
         return True
 
     def register_status_listener(self, listener):
@@ -93,8 +94,8 @@ class StrictDriver:
     def unregister_reply_listener(self, listener):
         self.order.append("unreg_reply")
 
-    def stop(self):
-        self.order.append("stop")
+    def disconnect(self):
+        self.order.append("disconnect")
 
     def close(self):
         self.order.append("close")
@@ -177,6 +178,16 @@ class TestMockAdapter(unittest.TestCase):
         )
         self.assertEqual(self.adapter._driver.power_floor, 8.0)
 
+    def test_05b_power_scaling_disabled_emitted(self):
+        self.service.enable_power_scaling = False
+        self.adapter.write_header([])
+        transcript = self.adapter._driver.gluescript
+        self.assertTrue(
+            any(
+                "set_power_scaling_enabled(False)" in line for line in transcript
+            )
+        )
+
     def test_10_register_before_start(self):
         from meerk40t.ruida_pa.mk_adapter import MKAdapter
 
@@ -187,7 +198,7 @@ class TestMockAdapter(unittest.TestCase):
         result = adapter.start()
         self.assertTrue(result)
         self.assertEqual(
-            strict.order, ["reg_status", "reg_error", "reg_reply", "start"]
+            strict.order, ["reg_status", "reg_error", "reg_reply", "connect"]
         )
 
     def test_10_close_stops_before_deregister(self):
@@ -201,7 +212,7 @@ class TestMockAdapter(unittest.TestCase):
         adapter.close()
         self.assertEqual(
             strict.order,
-            ["stop", "unreg_status", "unreg_error", "unreg_reply", "close"],
+            ["disconnect", "unreg_status", "unreg_error", "unreg_reply", "close"],
         )
         self.assertIsNone(adapter._driver)
         self.assertFalse(adapter.connected)
@@ -224,9 +235,9 @@ class TestMockAdapter(unittest.TestCase):
         second = adapter._driver
         self.assertIsNot(first, second)
         self.assertEqual(len(drivers), 2)
-        self.assertIn("stop", first.order)
+        self.assertIn("disconnect", first.order)
         self.assertIn("close", first.order)
-        self.assertEqual(second.order[-1], "start")
+        self.assertEqual(second.order[-1], "connect")
 
     def test_10_start_reuses_existing_driver(self):
         from meerk40t.ruida_pa.mk_adapter import MKAdapter
@@ -245,7 +256,7 @@ class TestMockAdapter(unittest.TestCase):
         adapter.start()
         self.assertIs(adapter._driver, first)
         self.assertEqual(len(drivers), 1)
-        self.assertEqual(first.order.count("start"), 2)
+        self.assertEqual(first.order.count("connect"), 2)
 
     def test_11_status_words_emitted(self):
         self.adapter._handle_status_event("CONNECTED")
@@ -295,17 +306,17 @@ class TestMockAdapter(unittest.TestCase):
         self.service.connection_mode = "usb"
         self.assertEqual(self.adapter._interface_label(), "UNKNOWN")
 
-    def test_06_dwell_and_add_delay(self):
+    def test_06_pierce_and_add_delay(self):
         self.adapter.write_header([])
         self.adapter.write_settings(
             {"part": 0, "power": 1000.0, "speed": 40.0, "color": 0}, raster=False
         )
-        self.adapter.dwell(100.0)
+        self.adapter.pierce(100.0)
         self.adapter.add_delay(5.0)
         self.adapter._driver.end_job()
         self.adapter._driver.stage_gluescript()
         script = self.adapter._driver.rpascript
-        self.assertIn("CUT_DWELL 100.000mS", script)
+        self.assertIn("CUT_PIERCE 100.000mS", script)
         self.assertIn("ADD_CUT_DELAY 5.000mS", script)
 
     def test_07_scan_rows(self):
@@ -347,6 +358,34 @@ class TestMockAdapter(unittest.TestCase):
                 data = f.read()
             self.assertTrue(data.startswith(b"RDWORKV"))
             self.assertTrue(len(data) > 8)
+
+    def test_09_stage_script_does_not_run_job(self):
+        from unittest import mock
+
+        from meerk40t.ruida_pa import mk_adapter
+
+        cut = FakeCut(
+            50000.0,
+            75000.0,
+            settings={"part": 0, "power": 1000.0, "speed": 40.0, "color": 0},
+        )
+        with mock.patch.object(mk_adapter.RdDriver, "run_job") as run_job:
+            self.adapter.stage_script([cut])
+            run_job.assert_not_called()
+
+    def test_09_stage_script_interpolates_quad(self):
+        from meerk40t.core.cutcode.quadcut import QuadCut
+
+        cut = QuadCut(
+            (0, 0),
+            (5000, 5000),
+            (10000, 0),
+            settings={"part": 0, "power": 1000.0, "speed": 40.0, "color": 0},
+        )
+        script = self.adapter.stage_script([cut])
+        cuts = [line for line in script if line.startswith("CUT_")]
+        # A curved cut must be emitted as multiple interpolated cut segments.
+        self.assertGreater(len(cuts), 1)
 
 
 class TestLoader(unittest.TestCase):
@@ -429,7 +468,7 @@ class TestConnectionDriverLifecycle(unittest.TestCase):
             second = device.driver.adapter._driver
             self.assertIsNot(first, second)
             self.assertEqual(len(drivers), 2)
-            self.assertIn("stop", first.order)
+            self.assertIn("disconnect", first.order)
             self.assertIn("close", first.order)
         finally:
             kernel()
@@ -451,7 +490,7 @@ class TestConnectionDriverLifecycle(unittest.TestCase):
             device("connect\n")
             self.assertIs(device.driver.adapter._driver, first)
             self.assertEqual(len(drivers), 1)
-            self.assertEqual(first.order.count("start"), 2)
+            self.assertEqual(first.order.count("connect"), 2)
         finally:
             kernel()
 
@@ -683,7 +722,7 @@ class TestDriverJobIdle(unittest.TestCase):
                 def jump(self, *a):
                     pass
 
-                def dwell(self, *a):
+                def pierce(self, *a):
                     pass
 
             stub = StubAdapter()
@@ -699,6 +738,89 @@ class TestDriverJobIdle(unittest.TestCase):
             device.driver.plot_start()
             self.assertEqual(stub.tails, 1)
             self.assertTrue(events and events[-1].endswith("Idle"), events)
+        finally:
+            kernel()
+
+    @staticmethod
+    def _ruida_pa_plugin():
+        from meerk40t.ruida_pa import plugin as ruida_pa_driver
+
+        return ruida_pa_driver.plugin
+
+
+class TestJobRunningWarning(unittest.TestCase):
+    """JobRunningError from ruida-pa is reported as a "Job Running" warning."""
+
+    def setUp(self):
+        from meerk40t.ruida_pa.mk_adapter import MKAdapter
+
+        self.service = FakeService()
+        self.adapter = MKAdapter(self.service)
+
+    def test_live_command_warns_instead_of_raising(self):
+        from ruida_pa.rpascript.gluescript import JobRunningError
+
+        class RaisingDriver:
+            def jog_xy_to(self, x, y):
+                raise JobRunningError("busy")
+
+        self.adapter._driver = RaisingDriver()
+        result = self.adapter.jog_xy_to(1000.0, 2000.0)
+        self.assertIsNone(result)
+        recorded = [m[1] for m in self.service.messages]
+        self.assertIn("Job Running", recorded)
+
+    def test_live_command_still_runs_when_idle(self):
+        rec = RecordingDriver()
+        self.adapter._driver = rec
+        self.adapter.jog_xy_to(1000.0, 2000.0)
+        self.assertEqual(rec.calls[-1], ("jog_xy_to", 1.0, 2.0))
+
+    def test_job_control_commands_not_swallowed(self):
+        class ControlDriver:
+            def __init__(self):
+                self.calls = []
+
+            def pause(self):
+                self.calls.append("pause")
+
+            def resume(self):
+                self.calls.append("resume")
+
+            def stop_job(self):
+                self.calls.append("stop_job")
+
+        driver = ControlDriver()
+        self.adapter._driver = driver
+        self.adapter.pause()
+        self.adapter.resume()
+        self.adapter.stop_job()
+        self.assertEqual(driver.calls, ["pause", "resume", "stop_job"])
+
+    def test_plot_start_guard_warns_and_skips(self):
+        from meerk40t.core.cutcode.linecut import LineCut
+
+        kernel = bootstrap.bootstrap(plugins=[self._ruida_pa_plugin()])
+        try:
+            kernel.console("service device start -i ruida_pa 0\n")
+            device = kernel.root.device
+            driver = device.driver
+            driver.adapter.job_running = True
+            events = []
+            device.channel(f"{device.safe_label}/events").watch(events.append)
+            cut = LineCut(
+                (0, 0),
+                (10000, 10000),
+                settings={"power": 700.0, "speed": 40.0, "color": "#ff0000"},
+            )
+            driver.queue.append(cut)
+            result = driver.plot_start()
+            self.assertFalse(result)
+            self.assertIn("Job Running", events)
+            self.assertNotIn("Plotting", events)
+            self.assertNotIn("Idle", events)
+            self.assertEqual(driver.queue, [])
+            self.assertEqual(driver.get_internal_queue_status(), (0, 0))
         finally:
             kernel()
 

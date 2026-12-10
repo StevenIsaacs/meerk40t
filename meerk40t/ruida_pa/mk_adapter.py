@@ -16,12 +16,28 @@ Unit conversion: MeerK40t native units are µm (micrometers); GlueScript uses
 mm, so coordinates are divided by 1000 before authoring.
 """
 
+import functools
 import threading
 
 # ruida-pa is optional; the plugin refuses to load when it is unavailable.
+from ruida_pa.rpascript.gluescript import JobRunningError
 from ruida_pa.ruidadriver.ruida_driver import RdDriver
 
+from meerk40t.core.cutcode.cubiccut import CubicCut
+from meerk40t.core.cutcode.dwellcut import DwellCut
+from meerk40t.core.cutcode.gotocut import GotoCut
+from meerk40t.core.cutcode.homecut import HomeCut
+from meerk40t.core.cutcode.inputcut import InputCut
+from meerk40t.core.cutcode.linecut import LineCut
+from meerk40t.core.cutcode.outputcut import OutputCut
+from meerk40t.core.cutcode.plotcut import PlotCut
+from meerk40t.core.cutcode.quadcut import QuadCut
+from meerk40t.core.cutcode.rastercut import RasterCut
+from meerk40t.core.cutcode.waitcut import WaitCut
+from meerk40t.core.geomstr import Geomstr
+from meerk40t.core.plotplanner import PlotPlanner
 from meerk40t.core.units import Length
+from meerk40t.device.basedevice import PLOT_FINISH, PLOT_JOG, PLOT_RAPID
 
 try:
     from ruida_pa.rpalib.rpyc_client import RpcRdDriver
@@ -35,6 +51,25 @@ else:
 def rpc_support_available():
     """Return True when ruida-pa RPC (rpyc) support is importable."""
     return RpcRdDriver is not None
+
+
+def _warn_if_job_running(fn):
+    """Warn to the controller window instead of raising while a job runs.
+
+    The upstream ruida-pa driver raises ``JobRunningError`` when a gluescript
+    command is issued while the controller is running a job. Live commands
+    (jog, home, focus, pierce, delay) are legitimately attempted in that
+    state, so the adapter reports "Job Running" and drops the command rather
+    than letting the exception escape to the spooler thread.
+    """
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        try:
+            return fn(self, *args, **kwargs)
+        except JobRunningError:
+            self._status_out("Job Running")
+            return None
+    return wrapper
 
 
 _TRANSPORT_EVENTS = {
@@ -277,7 +312,7 @@ class MKAdapter:
 
     def _driver_start(self):
         host, usb, protocol = self.resolve_start_args()
-        return self._driver.start(
+        return self._driver.connect(
             network_host=host,
             usb_device=usb,
             magic=self.service.magic,
@@ -330,7 +365,7 @@ class MKAdapter:
 
     def stop(self):
         if self._driver is not None:
-            self._driver.stop()
+            self._driver.disconnect()
         self.connected = False
 
     def close(self):
@@ -339,7 +374,7 @@ class MKAdapter:
         self._listener_stop = True
         if self._driver is not None:
             try:
-                self._driver.stop()
+                self._driver.disconnect()
             except Exception:
                 pass
             self._unregister_listeners()
@@ -538,18 +573,20 @@ class MKAdapter:
 
     def write_header(self, queue):
         """
-        Start a new job: new_gluescript() + declare_job() and, when power
-        scaling is enabled, the GlueScript config setters.
+        Start a new job: ``declare_job()`` (which resets the transcript)
+        followed by the power-scaling config setters.
         """
         if self._driver is None:
             # Offline authoring (e.g. `.rd` export) does not require a session.
             self._driver = self._make_driver()
         driver = self._driver
-        driver.new_gluescript()
         label = getattr(self.service, "label", "RuidaPA")
         driver.declare_job(label, ref_point="MACHINE")
+        # declare_job() resets the transcript, so the power-scaling setter must
+        # be emitted after it. Always emit it so the panel setting is honored
+        # (GlueScript defaults power_scaling_enabled to True).
+        driver.set_power_scaling_enabled(self.service.enable_power_scaling)
         if self.service.enable_power_scaling:
-            driver.set_power_scaling_enabled(True)
             driver.set_power_floor(self.service.power_floor)
 
     def write_settings(self, settings, raster=False):
@@ -616,24 +653,31 @@ class MKAdapter:
     # Live / control commands
     # ------------------------------------------------------------------ #
 
+    @_warn_if_job_running
     def focus_z(self):
         self._driver.focus_z()
 
+    @_warn_if_job_running
     def home(self):
         self._driver.home()
 
+    @_warn_if_job_running
     def home_z(self):
         self._driver.home_z()
 
-    def dwell(self, time_in_ms):
-        self._driver.dwell(time_in_ms)
+    @_warn_if_job_running
+    def pierce(self, time_in_ms):
+        self._driver.pierce(time_in_ms)
 
+    @_warn_if_job_running
     def add_delay(self, time_in_ms):
         self._driver.add_delay(time_in_ms)
 
+    @_warn_if_job_running
     def laser_on_delay(self, time_in_ms):
         self._driver.laser_on_delay(time_in_ms)
 
+    @_warn_if_job_running
     def laser_off_delay(self, time_in_ms):
         self._driver.laser_off_delay(time_in_ms)
 
@@ -646,10 +690,12 @@ class MKAdapter:
     def stop_job(self):
         self._driver.stop_job()
 
+    @_warn_if_job_running
     def jog_xy_to(self, x, y):
         nx, ny = self._to_native(x, y)
         self._driver.jog_xy_to(nx / 1000.0, ny / 1000.0)
 
+    @_warn_if_job_running
     def jog_xy_rel(self, dx, dy):
         ndx, ndy = self._to_native_delta(dx, dy)
         self._driver.jog_xy_rel(ndx / 1000.0, ndy / 1000.0)
@@ -668,16 +714,83 @@ class MKAdapter:
         for q in queue:
             if hasattr(q, "settings"):
                 current_settings = q.settings
-                _raster = type(q).__name__ == "RasterCut"
+                _raster = isinstance(q, RasterCut)
                 if current_settings is not last_settings:
                     self.write_settings(current_settings, _raster)
                     last_settings = current_settings
             start_x, start_y = q.start
             self.jump(start_x, start_y)
-            self.mark(*q.end)
+            self._stage_cut_geometry(q)
         self._driver.end_job()
         self._driver.stage_gluescript()
         return list(self._driver.rpascript)
+
+    def _stage_cut_geometry(self, q):
+        """Author the saved-job geometry for a single cut object.
+
+        Mirrors the per-type handling in ``RuidaPADriver.plot_start`` but for
+        offline authoring: no live power/speed/position tracking. Live-only
+        commands (home) are skipped since they never persist to a saved job.
+        """
+        if isinstance(q, LineCut):
+            self.mark(*q.end)
+        elif isinstance(q, QuadCut):
+            interp = self.service.interpolate
+            g = Geomstr()
+            g.quad(complex(*q.start), complex(*q.c()), complex(*q.end))
+            for p in list(g.as_equal_interpolated_points(distance=interp))[1:]:
+                self.mark(p.real, p.imag)
+        elif isinstance(q, CubicCut):
+            interp = self.service.interpolate
+            g = Geomstr()
+            g.cubic(
+                complex(*q.start),
+                complex(*q.c1()),
+                complex(*q.c2()),
+                complex(*q.end),
+            )
+            for p in list(g.as_equal_interpolated_points(distance=interp))[1:]:
+                self.mark(p.real, p.imag)
+        elif isinstance(q, WaitCut):
+            self.add_delay(q.dwell_time)
+        elif isinstance(q, DwellCut):
+            self.pierce(q.dwell_time)
+        elif isinstance(q, HomeCut):
+            pass  # home is live-only; never part of a saved job
+        elif isinstance(q, GotoCut):
+            self.mark(q.start[0], q.start[1])
+        elif isinstance(q, (InputCut, OutputCut)):
+            pass
+        elif isinstance(q, PlotCut):
+            for ox, oy, on, x, y in q.plot:
+                if on > 0:
+                    self.mark(x, y)
+                else:
+                    self.jump(x, y)
+        elif isinstance(q, RasterCut):
+            self._stage_raster(q)
+        else:
+            self.mark(*q.end)
+
+    def _stage_raster(self, q):
+        """Author a raster cut through a PlotPlanner (run-chunked moves/cuts)."""
+        planner = PlotPlanner(
+            dict(), single=True, ppi=False, shift=False, group=True
+        )
+        planner.push(q)
+        for x, y, on in planner.gen():
+            if on > 1:
+                if isinstance(on, float):
+                    on = int(on)
+                if on & PLOT_FINISH:
+                    break
+                elif on & (PLOT_RAPID | PLOT_JOG):
+                    self.jump(x, y)
+                continue
+            if on > 0:
+                self.mark(x, y)
+            else:
+                self.jump(x, y)
 
     @staticmethod
     def _format_color(color):
