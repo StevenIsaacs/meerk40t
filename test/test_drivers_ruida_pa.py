@@ -1094,5 +1094,75 @@ class TestConnectedReadsStatusOnce(unittest.TestCase):
         self.assertIn(("pipe;usb_status", "Connected (TCP)"), service.signals)
 
 
+class TestEventWorkerSerialization(unittest.TestCase):
+    """The event worker applies status/error/reply callbacks in FIFO order.
+
+    Registered listeners only enqueue; a single worker thread drains the
+    queue, so controller state is never updated concurrently and events are
+    applied in arrival order (fixes the delayed/reversed RPC event symptom).
+    """
+
+    def _wait_until(self, predicate, timeout=5.0):
+        import time
+
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return False
+
+    def test_on_error_enqueues_and_worker_applies_in_order(self):
+        from meerk40t.ruida_pa.mk_adapter import MKAdapter
+
+        service = FakeService()
+        adapter = MKAdapter(service)
+        adapter._start_event_worker()
+        try:
+            adapter._on_error("first")
+            adapter._on_error("second")
+            adapter._on_error("third")
+            self.assertTrue(
+                self._wait_until(lambda: len(service.messages) >= 3),
+                "worker did not apply the queued error events",
+            )
+            emitted = [m[1] for m in service.messages]
+            self.assertEqual(emitted, ["first", "second", "third"])
+        finally:
+            adapter.close()
+
+    def test_job_running_transitions_apply_in_order(self):
+        from meerk40t.ruida_pa.mk_adapter import MKAdapter
+
+        service = FakeService()
+        adapter = MKAdapter(service)
+        adapter._start_event_worker()
+        try:
+            adapter._on_status({"MACHINE_STATUS_JOB_RUNNING": True})
+            adapter._on_status({"MACHINE_STATUS_JOB_RUNNING": False})
+            self.assertTrue(
+                self._wait_until(lambda: adapter.job_running is False),
+                "worker did not apply the job-running events",
+            )
+            emitted = [m[1] for m in service.messages]
+            self.assertEqual(emitted, ["Busy", "Idle"])
+            self.assertFalse(adapter.job_running)
+        finally:
+            adapter.close()
+
+    def test_close_stops_worker(self):
+        from meerk40t.ruida_pa.mk_adapter import MKAdapter
+
+        service = FakeService()
+        adapter = MKAdapter(service)
+        adapter._start_event_worker()
+        worker = adapter._event_worker
+        self.assertIsNotNone(worker)
+        self.assertTrue(worker.is_alive())
+        adapter.close()
+        self.assertIsNone(adapter._event_worker)
+        self.assertFalse(worker.is_alive())
+
+
 if __name__ == "__main__":
     unittest.main()

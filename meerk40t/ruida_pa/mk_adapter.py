@@ -17,6 +17,7 @@ mm, so coordinates are divided by 1000 before authoring.
 """
 
 import functools
+import queue
 import threading
 
 # ruida-pa is optional; the plugin refuses to load when it is unavailable.
@@ -94,6 +95,13 @@ class MKAdapter:
         self._lock = threading.Lock()
         self._current_layer = 0
         self._listener_stop = False
+
+        # Status/error/reply callbacks are delivered by RPyC (and, in direct
+        # mode, by the driver) from more than one thread and can arrive out of
+        # order. The registered listeners only enqueue onto this queue; a
+        # single worker thread applies them in FIFO order.
+        self._event_queue = queue.Queue()
+        self._event_worker = None
 
         # Reflection of the controller state (updated from status listeners).
         self.connected = False
@@ -255,7 +263,7 @@ class MKAdapter:
         return RdDriver()
 
     def _start_rpyc_event_loop(self, driver):
-        """Start a background thread that polls the RPyC connection.
+        """Start a background thread that serves the RPyC connection.
 
         RPyC's ``connect_stream()`` does not auto-start an event loop thread
         (unlike ``rpyc.utils.classic.connect()`` which does). Without this,
@@ -264,9 +272,11 @@ class MKAdapter:
         otherwise. This causes status events to appear "buffered" until an
         outgoing call forces delivery.
 
-        A background thread calling ``conn.poll()`` periodically drains
-        incoming messages and delivers callbacks in real time, matching the
-        responsiveness pattern used by other RPyC clients (e.g. Rayforge).
+        The thread calls ``conn.serve(0.5)`` in a loop: ``serve`` blocks up to
+        0.5 s for a frame (so the loop stays responsive to ``_listener_stop``
+        while idle) but dispatches each frame immediately and loops back
+        without an extra sleep, so a burst of callbacks is drained
+        back-to-back rather than one per interval.
         """
         import logging
 
@@ -283,14 +293,13 @@ class MKAdapter:
         def _loop():
             while not self._listener_stop:
                 try:
-                    import time
-
-                    time.sleep(0.5)
-                    conn.poll()
+                    conn.serve(0.5)
+                except EOFError:
+                    break
                 except Exception:
                     pass
 
-        thread = threading.Thread(target=_loop, daemon=True, name="rpyc-poll")
+        thread = threading.Thread(target=_loop, daemon=True, name="rpyc-serve")
         logger.info("Starting RPyC event loop thread on %s", conn)
         thread.start()
 
@@ -348,6 +357,7 @@ class MKAdapter:
         """
         self.close()
         self._driver = self._make_driver()
+        self._start_event_worker()
         self._register_listeners()
         result = self._driver_start()
         self._select_transforms()
@@ -358,6 +368,7 @@ class MKAdapter:
         """Start the connection using current service settings."""
         if self._driver is None:
             return self.open()
+        self._start_event_worker()
         result = self._driver_start()
         self._select_transforms()
         self._apply_current_status()
@@ -381,6 +392,10 @@ class MKAdapter:
             if hasattr(self._driver, "close"):
                 self._driver.close()
             self._driver = None
+        # Stop the event worker after the driver is torn down so an in-flight
+        # nested read (e.g. CONNECTED's current_status) fails fast rather than
+        # blocking the join on an unresponsive server.
+        self._stop_event_worker()
         self.connected = False
 
     # ------------------------------------------------------------------ #
@@ -388,8 +403,7 @@ class MKAdapter:
     # ------------------------------------------------------------------ #
 
     def _on_error(self, message):
-        channel = self.service.channel(f"{self.service.safe_label}/events")
-        channel(message)
+        self._event_queue.put(("error", message))
 
     def _status_out(self, message):
         """Emit a human-readable status word to the controller events channel."""
@@ -397,11 +411,12 @@ class MKAdapter:
         channel(message)
 
     def _on_reply(self, replies):
-        # Replies for addresses the driver handles itself are already decoded
-        # into status; nothing to forward by default.
-        pass
+        self._event_queue.put(("reply", replies))
 
     def _on_status(self, event):
+        self._event_queue.put(("status", event))
+
+    def _apply_status(self, event):
         if isinstance(event, dict):
             self._handle_status_dict(event)
             return
@@ -410,6 +425,65 @@ class MKAdapter:
         if name is None and isinstance(event, str):
             name = event
         self._handle_status_event(name)
+
+    def _apply_error(self, message):
+        channel = self.service.channel(f"{self.service.safe_label}/events")
+        channel(message)
+
+    def _apply_reply(self, replies):
+        # Replies for addresses the driver handles itself are already decoded
+        # into status; nothing to forward by default.
+        pass
+
+    def _event_worker_loop(self):
+        """Apply queued events in FIFO order until the sentinel arrives."""
+        while True:
+            item = self._event_queue.get()
+            if item is None:
+                break
+            kind, payload = item
+            try:
+                if kind == "status":
+                    self._apply_status(payload)
+                elif kind == "error":
+                    self._apply_error(payload)
+                else:
+                    self._apply_reply(payload)
+            except Exception:
+                pass  # Isolate handler failures; never kill the worker
+
+    def _start_event_worker(self):
+        """Start (or ensure) the single-threaded event worker.
+
+        Status/error/reply callbacks are delivered from more than one thread
+        and can arrive out of order. The registered listeners only enqueue;
+        this worker applies the events in arrival order on a single thread so
+        controller state is never updated concurrently.
+        """
+        if self._event_worker is not None and self._event_worker.is_alive():
+            return
+        # Drop any stale events left over from a previous connection.
+        try:
+            while True:
+                self._event_queue.get_nowait()
+        except queue.Empty:
+            pass
+        self._event_worker = threading.Thread(
+            target=self._event_worker_loop, daemon=True, name="ruida-pa-events"
+        )
+        self._event_worker.start()
+
+    def _stop_event_worker(self):
+        """Stop the event worker, draining it first where possible."""
+        worker = self._event_worker
+        self._event_worker = None
+        if worker is None:
+            return
+        try:
+            self._event_queue.put_nowait(None)
+        except Exception:
+            pass
+        worker.join(timeout=2.0)
 
     def _read_current_status(self):
         """Return the driver's ``current_status`` snapshot as a local dict.
