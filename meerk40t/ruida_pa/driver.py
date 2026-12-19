@@ -99,7 +99,17 @@ class RuidaPADriver(Parameters):
         return default
 
     def set(self, key, value):
-        pass
+        if key == "power":
+            self.power_dirty = True
+        if key == "speed":
+            self.speed_dirty = True
+        self.settings[key] = value
+
+    def clear_states(self):
+        self.on_value = 0
+        self.power_dirty = True
+        self.speed_dirty = True
+        self._current_power = -1.0
 
     def status(self):
         state_major = "moving" if self.adapter.job_running else "idle"
@@ -123,6 +133,7 @@ class RuidaPADriver(Parameters):
         self.events("Plotting")
         self._signal_updates = self.service.setting(bool, "signal_updates", True)
         self.adapter.write_header(self.queue)
+        self.clear_states()
         first = True
         last_settings = None
         total = len(self.queue)
@@ -136,19 +147,11 @@ class RuidaPADriver(Parameters):
                 if current_settings is not last_settings:
                     self.adapter.write_settings(current_settings, _raster)
                     last_settings = current_settings
-            x = self.native_x
-            y = self.native_y
-            start_x, start_y = q.start
-            if x != start_x or y != start_y or first:
-                first = False
-                self._move(start_x, start_y, cut=False)
-            if self.on_value != 1.0:
-                self.power_dirty = True
-            self.on_value = 1.0
+            # --- detect & apply layer settings BEFORE the jump move ---
             qpower = q.settings.get("power", self.power)
             qspeed = q.settings.get("speed", self.speed)
-            qraster_step_x = q.settings.get("raster_step_x")
-            qraster_step_y = q.settings.get("raster_step_y")
+            qraster_step_x = q.settings.get("raster_step_x", 0)
+            qraster_step_y = q.settings.get("raster_step_y", 0)
             if qpower != self.power:
                 self.set("power", qpower)
             if (
@@ -158,6 +161,16 @@ class RuidaPADriver(Parameters):
             ):
                 self.set("speed", qspeed)
             self.settings.update(q.settings)
+            # --- then jump to start ---
+            x = self.native_x
+            y = self.native_y
+            start_x, start_y = q.start
+            if x != start_x or y != start_y or first:
+                first = False
+                self._move(start_x, start_y, cut=False)
+            if self.on_value != 1.0:
+                self.power_dirty = True
+            self.on_value = 1.0
             if isinstance(q, LineCut):
                 self._move(*q.end, cut=True)
             elif isinstance(q, QuadCut):
