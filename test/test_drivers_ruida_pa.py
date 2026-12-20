@@ -24,7 +24,7 @@ class FakeChannel:
 
 
 class FakeService:
-    """Minimal stand-in for a RuidaPADevice for adapter unit tests."""
+    """Minimal stand-in for a RuidaPADevice for adapter/driver unit tests."""
 
     driver_mode = "direct"
     connection_mode = "auto"
@@ -53,6 +53,17 @@ class FakeService:
 
     def signal(self, *args, **kwargs):
         self.signals.append(args)
+
+    # Config-backed lookup shared by RuidaPADriver and MKAdapter: return the
+    # value stored under ``key`` (tests configure attributes such as
+    # home_corner), falling back to ``default``. ``current`` is the reported
+    # machine position.
+    def setting(self, typ, key, default=None):
+        return getattr(self, key, default)
+
+    @property
+    def current(self):
+        return (0.0, 0.0)
 
 
 class FakeCut:
@@ -120,6 +131,75 @@ class RecordingDriver:
         self.calls.append(("jog_xy_rel", dx, dy))
 
 
+class RecordingAdapter:
+    """Records MKAdapter authoring/gluescript calls made by the driver.
+
+    Mirrors the real MKAdapter authoring API (write_header/write_settings/
+    write_tail and the low-level cut_speed/power_range/mark/jump calls) so
+    RuidaPADriver can be exercised without hardware or the ruida-pa package.
+    """
+
+    def __init__(self, service):
+        self.service = service
+        self.calls = []
+        self.job_running = False
+
+    def _rec(self, name, *args):
+        self.calls.append((name, args))
+
+    # MKAdapter authoring API (called by RuidaPADriver.plot_start)
+    def write_header(self, queue):
+        label = getattr(self.service, "label", "RuidaPA")
+        self._rec("declare_job", label, "MACHINE")
+        self._rec("set_power_scaling_enabled", self.service.enable_power_scaling)
+        if self.service.enable_power_scaling:
+            self._rec("set_power_floor", self.service.power_floor)
+
+    def write_settings(self, settings, raster=False):
+        part = settings.get("part", 0)
+        layer = int(part) + 1
+        label = settings.get("desc") or f"Layer {layer}"
+        color = settings.get("color") or "#000000"
+        mode = "IMAGE" if raster else "VECTOR"
+        speed = settings.get("speed", 100.0)
+        if speed <= 0:
+            speed = 100.0
+        frequency = settings.get("frequency", 20.0)
+        power = settings.get("power", self.service.default_power * 10.0) / 10.0
+        self._rec(
+            "declare_layer", label, color, mode, "NONE", speed, frequency, power, power
+        )
+        coolant = settings.get("coolant", 0)
+        if coolant == 1:
+            self._rec("air_assist_on")
+        elif coolant == 2:
+            self._rec("air_assist_off")
+
+    def write_tail(self):
+        self._rec("end_job")
+        self._rec("stage_gluescript")
+        self._rec("run_job")
+
+    # Low-level gluescript calls
+    def cut_speed(self, speed):
+        self._rec("cut_speed", speed)
+
+    def power_range(self, lo, hi):
+        self._rec("power_range", lo, hi)
+
+    def mark(self, x, y):
+        self._rec("cut_xy_to", x / 1000.0, y / 1000.0)
+
+    def jump(self, x, y):
+        self._rec("move_xy_to", x / 1000.0, y / 1000.0)
+
+    def add_delay(self, ms):
+        self._rec("add_delay", ms)
+
+    def pierce(self, ms):
+        self._rec("pierce", ms)
+
+
 class TestMockAdapter(unittest.TestCase):
     def setUp(self):
         from meerk40t.ruida_pa.mk_adapter import MKAdapter
@@ -183,9 +263,7 @@ class TestMockAdapter(unittest.TestCase):
         self.adapter.write_header([])
         transcript = self.adapter._driver.gluescript
         self.assertTrue(
-            any(
-                "set_power_scaling_enabled(False)" in line for line in transcript
-            )
+            any("set_power_scaling_enabled(False)" in line for line in transcript)
         )
 
     def test_10_register_before_start(self):
@@ -686,6 +764,37 @@ class TestControllerPanel(unittest.TestCase):
         return ruida_pa_driver.plugin
 
 
+class StubAdapter:
+    """Adapter stub that records write_tail() calls; all other calls no-op."""
+
+    def __init__(self):
+        self.tails = 0
+
+    def write_header(self, queue):
+        pass
+
+    def write_settings(self, settings, raster=False):
+        pass
+
+    def write_tail(self):
+        self.tails += 1
+
+    def power_range(self, *a):
+        pass
+
+    def cut_speed(self, *a):
+        pass
+
+    def mark(self, *a):
+        pass
+
+    def jump(self, *a):
+        pass
+
+    def pierce(self, *a):
+        pass
+
+
 class TestDriverJobIdle(unittest.TestCase):
     """RuidaPADriver reports Idle when a plot job finishes."""
 
@@ -696,34 +805,6 @@ class TestDriverJobIdle(unittest.TestCase):
         try:
             kernel.console("service device start -i ruida_pa 0\n")
             device = kernel.root.device
-
-            class StubAdapter:
-                def __init__(self):
-                    self.tails = 0
-
-                def write_header(self, queue):
-                    pass
-
-                def write_settings(self, settings, raster=False):
-                    pass
-
-                def write_tail(self):
-                    self.tails += 1
-
-                def power_range(self, *a):
-                    pass
-
-                def cut_speed(self, *a):
-                    pass
-
-                def mark(self, *a):
-                    pass
-
-                def jump(self, *a):
-                    pass
-
-                def pierce(self, *a):
-                    pass
 
             stub = StubAdapter()
             device.driver.adapter = stub
@@ -829,6 +910,100 @@ class TestJobRunningWarning(unittest.TestCase):
         from meerk40t.ruida_pa import plugin as ruida_pa_driver
 
         return ruida_pa_driver.plugin
+
+
+class TestDriverPerJobSpeedPowerState(unittest.TestCase):
+    """Every plot_start run re-arms per-job speed/power state.
+
+    Regression tests for the cut_speed()/power_range() emission bug: a
+    repeat run of the same job must re-emit both with the layer's speed
+    (not the Parameters fallback), and a multi-layer job must emit each
+    layer's speed/power. Uses the real RuidaPADriver with a recording
+    stub adapter — no kernel bootstrap, no hardware.
+    """
+
+    SETTINGS_L1 = {
+        "part": 0,
+        "desc": "Layer 1",
+        "color": "#00ffff",
+        "speed": 150.0,
+        "frequency": 30.0,
+        "power": 150,
+    }
+    SETTINGS_L2 = {
+        "part": 1,
+        "desc": "Layer 2",
+        "color": "#ff0000",
+        "speed": 200.0,
+        "frequency": 30.0,
+        "power": 300,
+    }
+
+    def _driver(self):
+        from meerk40t.ruida_pa.driver import RuidaPADriver
+
+        service = FakeService()
+        driver = RuidaPADriver(service)
+        driver.adapter = RecordingAdapter(service)
+        return driver
+
+    def _rectangle(self):
+        """The reported 20x30 mm rectangle: 4 LineCuts sharing one settings dict."""
+        from meerk40t.core.cutcode.linecut import LineCut
+
+        points = [
+            ((380000, 190000), (360000, 190000)),
+            ((360000, 190000), (360000, 220000)),
+            ((360000, 220000), (380000, 220000)),
+            ((380000, 220000), (380000, 190000)),
+        ]
+        settings = dict(self.SETTINGS_L1)
+        return [LineCut(start, end, settings=settings) for start, end in points]
+
+    def _run(self, driver, queue):
+        """Run plot_start() once; return the recorded calls and clear them."""
+        driver.queue = queue
+        driver.plot_start()
+        calls = list(driver.adapter.calls)
+        driver.adapter.calls = []
+        return calls
+
+    def test_repeat_run_emits_cut_speed_and_power_range(self):
+        driver = self._driver()
+        run1 = self._run(driver, self._rectangle())
+        run2 = self._run(driver, self._rectangle())
+        for calls in (run1, run2):
+            self.assertEqual(calls.count(("cut_speed", (150.0,))), 1)
+            self.assertEqual(calls.count(("power_range", (15.0, 15.0))), 1)
+            names = [name for name, _ in calls]
+            self.assertLess(names.index("cut_speed"), names.index("move_xy_to"))
+            self.assertLess(names.index("move_xy_to"), names.index("power_range"))
+            self.assertLess(names.index("power_range"), names.index("cut_xy_to"))
+        motion = ("cut_speed", "move_xy_to", "power_range", "cut_xy_to")
+        filtered = [
+            [call for call in calls if call[0] in motion] for calls in (run1, run2)
+        ]
+        self.assertEqual(filtered[1], filtered[0])
+
+    def test_two_layer_job_emits_per_layer_speed_power(self):
+        from meerk40t.core.cutcode.linecut import LineCut
+
+        driver = self._driver()
+        queue = [
+            LineCut((0, 0), (20000, 0), settings=dict(self.SETTINGS_L1)),
+            LineCut((20000, 0), (20000, 20000), settings=dict(self.SETTINGS_L2)),
+        ]
+        calls = self._run(driver, queue)
+        layers = [args for name, args in calls if name == "declare_layer"]
+        self.assertEqual(len(layers), 2)
+        # declare_layer args: (label, color, mode, overscan, speed, ...).
+        self.assertEqual([args[4] for args in layers], [150.0, 200.0])
+        speeds = [args[0] for name, args in calls if name == "cut_speed"]
+        for value in (150.0, 200.0):
+            self.assertIn(value, speeds)
+        powers = [args for name, args in calls if name == "power_range"]
+        for value in ((15.0, 15.0), (30.0, 30.0)):
+            self.assertIn(value, powers)
 
 
 class _ThemesStub:

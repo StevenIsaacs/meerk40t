@@ -33,6 +33,8 @@ its contents as mandatory.
 
 ## Quick Commands
 
+**IMPORTANT**: This project uses `pip` for package management. NEVER use `uv`.
+
 ```bash
 # Install with all features
 pip install meerk40t[all]

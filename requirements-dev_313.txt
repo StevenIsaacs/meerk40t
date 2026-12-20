@@ -4,7 +4,7 @@ numpy
 wheel
 Pillow
 pyusb
-wxPython
+wxPython==4.2.4
 ezdxf
 opencv-python-headless>=4.10.0.84
 pytest

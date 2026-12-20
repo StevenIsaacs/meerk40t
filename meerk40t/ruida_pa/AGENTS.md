@@ -1,6 +1,31 @@
 This is an addendum to the primary AGENTS.md located in the MeerK40t project root and is specific to the ruida_pa driver.
 
-**IMPORTANT:** You are running inside a Docker container. The Python virtual environment `.venv` was created outside the container and therefore may have some packages which do not match the packages installed in the container. Do not modify the `.venv` Python virtual environment. If it is necessary to run tests, provide instructions for the user to do so outside the container.
+**IMPORTANT:** You are running inside a Docker container. These instructions conform to those in `/home/opencode/.config/opencode/AGENTS.md`.
+
+## Python Virtual Environment
+```bash
+cd /workspace
+
+# 1. Create the venv — `python3`, not `python` (no alias in this container)
+python3 -m venv .ocd-venv
+
+# 2. Refresh pip inside the venv (the ensurepip bootstrap can be stale)
+.ocd-venv/bin/pip install --upgrade pip
+
+# 3. Install dependencies — pick one:
+#    a) Minimal gate set (headless — sufficient for test_drivers_ruida_pa + flake8):
+.ocd-venv/bin/pip install -r requirements-nogui.txt flake8
+#    b) Full 3.13 line (project's intended dev file; includes wxPython/opencv):
+.ocd-venv/bin/pip install -r requirements_313.txt
+
+# 4. Only if the full unittest gate should run in-container (wheel must be copied in first):
+.ocd-venv/bin/pip install meerk40t/ruida_pa/dist/ruida_pa-0.25.0-py3-none-any.whl
+
+# 5. Gate
+.ocd-venv/bin/python -m unittest test.test_drivers_ruida_pa -v
+.ocd-venv/bin/python -m flake8 --max-line-length=88 --max-complexity=10 test/test_drivers_ruida_pa.py
+```
+
 ## Ruida PA Driver (ruida_pa) Development
 - The focus is development of the ruida_pa driver. Because of this it is not necessary to run a complete test suite. Only the tests directly related to the ruida_pa driver are needed.
 - The ruida_pa driver depends upon the `ruida-pa` package (upstream). Do not modify upstream `ruida-pa` sources — file changes as prompts for upstream maintainers instead.
