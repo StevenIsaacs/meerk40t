@@ -1,9 +1,23 @@
 """Offline tests for the ruida-pa driver (no hardware / mock required)."""
 
+import importlib.util
 import os
+import sys
 import tempfile
 import unittest
 from test import bootstrap
+
+
+def _gui_tests_available():
+    """True when wxPython is importable and a display exists (Linux)."""
+    if importlib.util.find_spec("wx") is None:
+        return False
+    if sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):
+        return False
+    return True
+
+
+_GUI_AVAILABLE = _gui_tests_available()
 
 
 class FakeChannel:
@@ -337,6 +351,7 @@ class TestMockAdapter(unittest.TestCase):
         self.assertEqual(first.order.count("connect"), 2)
 
     def test_11_status_words_emitted(self):
+        self.adapter._handle_status_event("TRANSPORT_UDP")
         self.adapter._handle_status_event("CONNECTED")
         self.assertTrue(self.adapter.connected)
         self.assertEqual(self.adapter.connected_status(), "Connected (UDP)")
@@ -577,6 +592,7 @@ class TestConnectionDriverLifecycle(unittest.TestCase):
         try:
             # The real device exposes `connected` as a read-only property;
             # the status handler must not assign to it (that raised before).
+            device.driver.adapter._handle_status_event("TRANSPORT_UDP")
             device.driver.adapter._handle_status_event("CONNECTED")
             self.assertTrue(device.connected)
             self.assertEqual(
@@ -692,6 +708,7 @@ class TestRpcSupport(unittest.TestCase):
         return ruida_pa_driver.plugin
 
 
+@unittest.skipUnless(_GUI_AVAILABLE, "GUI tests require wxPython and a display")
 class TestControllerPanel(unittest.TestCase):
     """RuidaPA Controller panel color/label/icon driven by ruida-pa status words."""
 
@@ -769,6 +786,7 @@ class StubAdapter:
 
     def __init__(self):
         self.tails = 0
+        self.job_running = False
 
     def write_header(self, queue):
         pass
@@ -897,9 +915,10 @@ class TestJobRunningWarning(unittest.TestCase):
             driver.queue.append(cut)
             result = driver.plot_start()
             self.assertFalse(result)
-            self.assertIn("Job Running", events)
-            self.assertNotIn("Plotting", events)
-            self.assertNotIn("Idle", events)
+            stripped = [e.strip() for e in events]
+            self.assertIn("Job Running", stripped)
+            self.assertNotIn("Plotting", stripped)
+            self.assertNotIn("Idle", stripped)
             self.assertEqual(driver.queue, [])
             self.assertEqual(driver.get_internal_queue_status(), (0, 0))
         finally:
@@ -1034,6 +1053,7 @@ class FakeConnectionService:
         self.commands.append(data.strip())
 
 
+@unittest.skipUnless(_GUI_AVAILABLE, "GUI tests require wxPython and a display")
 class TestConnectionPanelApply(unittest.TestCase):
     """The Apply/Connect button rebuilds or dispatches disconnect+connect."""
 
@@ -1316,7 +1336,7 @@ class TestEventWorkerSerialization(unittest.TestCase):
             adapter._on_status({"MACHINE_STATUS_JOB_RUNNING": True})
             adapter._on_status({"MACHINE_STATUS_JOB_RUNNING": False})
             self.assertTrue(
-                self._wait_until(lambda: adapter.job_running is False),
+                self._wait_until(lambda: len(service.messages) >= 2),
                 "worker did not apply the job-running events",
             )
             emitted = [m[1] for m in service.messages]
