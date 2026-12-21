@@ -134,125 +134,133 @@ class RuidaPADriver(Parameters):
         self._signal_updates = self.service.setting(bool, "signal_updates", True)
         self.adapter.write_header(self.queue)
         self.clear_states()
-        first = True
-        last_settings = None
         total = len(self.queue)
-        current = 0
-        for q in self.queue:
-            current += 1
+        last_settings = None
+        for current, q in enumerate(self.queue, 1):
             self._set_queue_status(current, total)
-            if hasattr(q, "settings"):
-                current_settings = q.settings
-                _raster = isinstance(q, RasterCut)
-                if current_settings is not last_settings:
-                    self.adapter.write_settings(current_settings, _raster)
-                    last_settings = current_settings
-            # --- detect & apply layer settings BEFORE the jump move ---
-            qpower = q.settings.get("power", self.power)
-            qspeed = q.settings.get("speed", self.speed)
-            qraster_step_x = q.settings.get("raster_step_x", 0)
-            qraster_step_y = q.settings.get("raster_step_y", 0)
-            if qpower != self.power:
-                self.set("power", qpower)
-            if (
-                qspeed != self.speed
-                or qraster_step_x != self.raster_step_x
-                or qraster_step_y != self.raster_step_y
-            ):
-                self.set("speed", qspeed)
-            self.settings.update(q.settings)
-            # --- then jump to start ---
-            x = self.native_x
-            y = self.native_y
-            start_x, start_y = q.start
-            if x != start_x or y != start_y or first:
-                first = False
-                self._move(start_x, start_y, cut=False)
-            if self.on_value != 1.0:
-                self.power_dirty = True
-            self.on_value = 1.0
-            if isinstance(q, LineCut):
-                self._move(*q.end, cut=True)
-            elif isinstance(q, QuadCut):
-                interp = self.service.interpolate
-                g = Geomstr()
-                g.quad(complex(*q.start), complex(*q.c()), complex(*q.end))
-                for p in list(g.as_equal_interpolated_points(distance=interp))[1:]:
-                    while self.paused:
-                        time.sleep(0.05)
-                    self._move(p.real, p.imag, cut=True)
-            elif isinstance(q, CubicCut):
-                interp = self.service.interpolate
-                g = Geomstr()
-                g.cubic(
-                    complex(*q.start),
-                    complex(*q.c1()),
-                    complex(*q.c2()),
-                    complex(*q.end),
-                )
-                for p in list(g.as_equal_interpolated_points(distance=interp))[1:]:
-                    while self.paused:
-                        time.sleep(0.05)
-                    self._move(p.real, p.imag, cut=True)
-            elif isinstance(q, WaitCut):
-                self.adapter.add_delay(q.dwell_time)
-            elif isinstance(q, HomeCut):
-                self.home()
-            elif isinstance(q, GotoCut):
-                start = q.start
-                self._move(start[0], start[1], cut=True)
-            elif isinstance(q, DwellCut):
-                self.adapter.pierce(q.dwell_time)
-            elif isinstance(q, (InputCut, OutputCut)):
-                pass
-            elif isinstance(q, PlotCut):
-                self.set("power", 1000)
-                for ox, oy, on, x, y in q.plot:
-                    while self.hold_work(0):
-                        time.sleep(0.05)
-                    if self.on_value != on:
-                        self.power_dirty = True
-                    self.on_value = on
-                    self._move(x, y, cut=self.on_value > 0)
-            else:
-                # RasterCut
-                self.plot_planner.push(q)
-                _lines = 0
-                for x, y, on in self.plot_planner.gen():
-                    while self.hold_work(0):
-                        time.sleep(0.05)
-                    time.sleep(0)
-                    if on > 1:
-                        if isinstance(on, float):
-                            on = int(on)
-                        if on & PLOT_FINISH:
-                            break
-                        elif on & PLOT_SETTING:
-                            p_set = Parameters(self.plot_planner.settings)
-                            if p_set.power != self.power:
-                                self.set("power", p_set.power)
-                            if (
-                                p_set.speed != self.speed
-                                or p_set.raster_step_x != self.raster_step_x
-                                or p_set.raster_step_y != self.raster_step_y
-                            ):
-                                self.set("speed", p_set.speed)
-                            self.settings.update(p_set.settings)
-                        elif on & (PLOT_RAPID | PLOT_JOG):
-                            self._move(x, y, cut=False)
-                        continue
-                    if self.on_value != on:
-                        self.power_dirty = True
-                    self.on_value = on
-                    _lines += 1
-                    _update = _lines % 100 == 0
-                    self._move(x, y, cut=self.on_value > 0, update=_update)
+            last_settings = self._prepare_cut(q, current == 1, last_settings)
+            self._execute_cut(q)
         self.queue.clear()
         self._set_queue_status(0, 0)
         self.adapter.write_tail()
         self.events("Idle")
         self._signal_updates = False
         return False
+
+    def _prepare_cut(self, q, is_first, last_settings):
+        if hasattr(q, "settings"):
+            current_settings = q.settings
+            _raster = isinstance(q, RasterCut)
+            if current_settings is not last_settings:
+                self.adapter.write_settings(current_settings, _raster)
+                last_settings = current_settings
+        # Apply layer settings before the jump move.
+        self._apply_layer_settings(q)
+        start_x, start_y = q.start
+        if is_first or self.native_x != start_x or self.native_y != start_y:
+            self._move(start_x, start_y, cut=False)
+        if self.on_value != 1.0:
+            self.power_dirty = True
+        self.on_value = 1.0
+        return last_settings
+
+    def _apply_layer_settings(self, q):
+        qpower = q.settings.get("power", self.power)
+        qspeed = q.settings.get("speed", self.speed)
+        qraster_step_x = q.settings.get("raster_step_x", 0)
+        qraster_step_y = q.settings.get("raster_step_y", 0)
+        if qpower != self.power:
+            self.set("power", qpower)
+        if (
+            qspeed != self.speed
+            or qraster_step_x != self.raster_step_x
+            or qraster_step_y != self.raster_step_y
+        ):
+            self.set("speed", qspeed)
+        self.settings.update(q.settings)
+
+    def _execute_cut(self, q):
+        if isinstance(q, LineCut):
+            self._move(*q.end, cut=True)
+        elif isinstance(q, (QuadCut, CubicCut)):
+            self._exec_interpolated(q)
+        elif isinstance(q, WaitCut):
+            self.adapter.add_delay(q.dwell_time)
+        elif isinstance(q, HomeCut):
+            self.home()
+        elif isinstance(q, GotoCut):
+            self._move(q.start[0], q.start[1], cut=True)
+        elif isinstance(q, DwellCut):
+            self.adapter.pierce(q.dwell_time)
+        elif isinstance(q, (InputCut, OutputCut)):
+            pass
+        elif isinstance(q, PlotCut):
+            self._exec_plot_cut(q)
+        else:
+            self._exec_raster_cut(q)
+
+    def _exec_interpolated(self, q):
+        g = Geomstr()
+        if isinstance(q, QuadCut):
+            g.quad(complex(*q.start), complex(*q.c()), complex(*q.end))
+        else:
+            g.cubic(
+                complex(*q.start),
+                complex(*q.c1()),
+                complex(*q.c2()),
+                complex(*q.end),
+            )
+        interp = self.service.interpolate
+        for p in list(g.as_equal_interpolated_points(distance=interp))[1:]:
+            while self.paused:
+                time.sleep(0.05)
+            self._move(p.real, p.imag, cut=True)
+
+    def _exec_plot_cut(self, q):
+        self.set("power", 1000)
+        for ox, oy, on, x, y in q.plot:
+            while self.hold_work(0):
+                time.sleep(0.05)
+            if self.on_value != on:
+                self.power_dirty = True
+            self.on_value = on
+            self._move(x, y, cut=self.on_value > 0)
+
+    def _exec_raster_cut(self, q):
+        self.plot_planner.push(q)
+        _lines = 0
+        for x, y, on in self.plot_planner.gen():
+            while self.hold_work(0):
+                time.sleep(0.05)
+            time.sleep(0)
+            if on > 1:
+                if isinstance(on, float):
+                    on = int(on)
+                if on & PLOT_FINISH:
+                    break
+                elif on & PLOT_SETTING:
+                    self._apply_raster_settings()
+                elif on & (PLOT_RAPID | PLOT_JOG):
+                    self._move(x, y, cut=False)
+                continue
+            if self.on_value != on:
+                self.power_dirty = True
+            self.on_value = on
+            _lines += 1
+            _update = _lines % 100 == 0
+            self._move(x, y, cut=self.on_value > 0, update=_update)
+
+    def _apply_raster_settings(self):
+        p_set = Parameters(self.plot_planner.settings)
+        if p_set.power != self.power:
+            self.set("power", p_set.power)
+        if (
+            p_set.speed != self.speed
+            or p_set.raster_step_x != self.raster_step_x
+            or p_set.raster_step_y != self.raster_step_y
+        ):
+            self.set("speed", p_set.speed)
+        self.settings.update(p_set.settings)
 
     def move_abs(self, x, y):
         x, y = self.service.view.position(x, y)
