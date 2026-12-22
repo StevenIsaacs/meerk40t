@@ -481,6 +481,105 @@ class TestMockAdapter(unittest.TestCase):
         self.assertGreater(len(cuts), 1)
 
 
+class TestOverscanMapping(unittest.TestCase):
+    """Raster overscan mode selection in MKAdapter._overscan_for()."""
+
+    def setUp(self):
+        from meerk40t.ruida_pa.mk_adapter import MKAdapter
+
+        self.MKAdapter = MKAdapter
+        self.service = FakeService()
+        self.adapter = MKAdapter(self.service)
+
+    def _stage(self, settings, raster=True):
+        self.adapter.write_header([])
+        self.adapter.write_settings(settings, raster=raster)
+        self.adapter._driver.end_job()
+        self.adapter._driver.stage_gluescript()
+        return self.adapter._driver.rpascript
+
+    def test_overscan_for_horizontal_bidirectional(self):
+        settings = {"raster_step_x": 0, "raster_step_y": 3.0, "bidirectional": True}
+        self.assertEqual(
+            self.MKAdapter._overscan_for(settings, raster=True), "X_BI"
+        )
+
+    def test_overscan_for_horizontal_unidirectional(self):
+        settings = {"raster_step_x": 0, "raster_step_y": 3.0, "bidirectional": False}
+        self.assertEqual(self.MKAdapter._overscan_for(settings, raster=True), "X")
+
+    def test_overscan_for_vertical_bidirectional(self):
+        settings = {"raster_step_x": 3.0, "raster_step_y": 0, "bidirectional": True}
+        self.assertEqual(
+            self.MKAdapter._overscan_for(settings, raster=True), "Y_BI"
+        )
+
+    def test_overscan_for_vertical_unidirectional(self):
+        settings = {"raster_step_x": 3.0, "raster_step_y": 0, "bidirectional": False}
+        self.assertEqual(self.MKAdapter._overscan_for(settings, raster=True), "Y")
+
+    def test_overscan_for_mixed_axes(self):
+        settings = {"raster_step_x": 3.0, "raster_step_y": 3.0, "bidirectional": True}
+        self.assertEqual(self.MKAdapter._overscan_for(settings, raster=True), "NONE")
+
+    def test_overscan_for_missing_steps(self):
+        self.assertEqual(
+            self.MKAdapter._overscan_for({"bidirectional": True}, raster=True),
+            "NONE",
+        )
+
+    def test_overscan_for_vector(self):
+        settings = {"raster_step_x": 3.0, "raster_step_y": 0, "bidirectional": True}
+        self.assertEqual(
+            self.MKAdapter._overscan_for(settings, raster=False), "NONE"
+        )
+
+    def test_overscan_for_bidirectional_default(self):
+        self.assertEqual(
+            self.MKAdapter._overscan_for({"raster_step_y": 3.0}, raster=True),
+            "X_BI",
+        )
+
+    def test_overscan_for_zero_length_still_emits(self):
+        settings = {
+            "overscan": 0,
+            "raster_step_x": 0,
+            "raster_step_y": 3.0,
+            "bidirectional": True,
+        }
+        self.assertEqual(
+            self.MKAdapter._overscan_for(settings, raster=True), "X_BI"
+        )
+
+    def test_overscan_horizontal_bidirectional_script(self):
+        settings = {
+            "part": 0,
+            "power": 1000.0,
+            "speed": 100.0,
+            "color": 0,
+            "raster_step_x": 0,
+            "raster_step_y": 3.0,
+            "bidirectional": True,
+        }
+        script = self._stage(settings, raster=True)
+        self.assertIn("OVERSCAN_H_BI", script)
+
+    def test_overscan_mixed_axes_script(self):
+        settings = {
+            "part": 0,
+            "power": 1000.0,
+            "speed": 100.0,
+            "color": 0,
+            "raster_step_x": 3.0,
+            "raster_step_y": 3.0,
+            "bidirectional": True,
+        }
+        script = self._stage(settings, raster=True)
+        # Mixed axes resolve to NONE; no single-axis overscan mode is emitted.
+        self.assertIn("OVERSCAN_OFF", script)
+        self.assertNotIn("OVERSCAN_H_BI", script)
+
+
 class TestLoader(unittest.TestCase):
     def test_loader_builds_ops_and_elements(self):
         kernel = bootstrap.bootstrap(plugins=[self._ruida_pa_plugin()])

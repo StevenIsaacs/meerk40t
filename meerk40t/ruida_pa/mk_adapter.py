@@ -679,7 +679,7 @@ class MKAdapter:
             speed = 100.0
         frequency = settings.get("frequency", 20.0)
         power = settings.get("power", self.service.default_power * 10.0) / 10.0
-        overscan = self._overscan_for(settings)
+        overscan = self._overscan_for(settings, raster)
         driver.declare_layer(
             label,
             color,
@@ -885,14 +885,29 @@ class MKAdapter:
         return f"#{value & 0xFFFFFF:06x}"
 
     @staticmethod
-    def _overscan_for(settings):
+    def _overscan_for(settings, raster=False):
+        """Select the GlueScript overscan mode for a layer.
+
+        Args:
+            settings: MeerK40t settings dict. Uses ``raster_step_x``,
+                ``raster_step_y`` and ``bidirectional``.
+            raster: True for raster/image layers.
+
+        Returns:
+            One of ``"NONE"``, ``"X"``, ``"X_BI"``, ``"Y"``, ``"Y_BI"``.
+        """
+        if not raster:
+            return "NONE"
         step_x = settings.get("raster_step_x", 0)
         step_y = settings.get("raster_step_y", 0)
-        direction = settings.get("raster_direction", 1)
-        if step_x:
-            return "X_BI" if direction == 1 else "X"
+        if step_x and step_y:
+            return "NONE"
+        bidirectional = bool(settings.get("bidirectional", True))
+        suffix = "_BI" if bidirectional else ""
         if step_y:
-            return "Y_BI" if direction == 1 else "Y"
+            return f"X{suffix}"
+        if step_x:
+            return f"Y{suffix}"
         return "NONE"
 
 
