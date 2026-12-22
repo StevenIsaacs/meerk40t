@@ -155,6 +155,8 @@ build-dir/
 flatpak-repo/
 *.flatpak
 
-# OpenCode AI settings
+# OpenCode AI (and containered) settings
 .codesearch.db
 .opencode
+.opencode-home
+
