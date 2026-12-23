@@ -241,9 +241,11 @@ class ConnectionPanel(ScrolledPanel):
             return
 
         # A change to the driver mode, connection mode, network protocol, or
-        # any RPC server field requires the driver to be torn down and rebuilt
-        # (these are captured when the driver is constructed). Any other change
-        # only needs a disconnect + connect with the existing driver.
+        # any RPC server field is captured when the driver is constructed, so
+        # reconnect tears the driver down and rebuilds it in one step. Any
+        # other change does not affect driver construction, but disconnect
+        # tears the driver down, so the following connect builds a fresh
+        # driver before reconnecting.
         rebuild = (
             self._pending_driver_mode != service.driver_mode
             or self._pending_connection_mode != service.connection_mode

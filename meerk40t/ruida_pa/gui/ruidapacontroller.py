@@ -54,19 +54,20 @@ class RuidaPaControllerPanel(wx.ScrolledWindow):
         # end wxGlade
         self.max = 0
         self.state = None
+        self.initial_color = "#808080"
         self.disconnected_color = "#dfdf00"
         self.idle_color = "#00ff00"
         self.moving_color = "#008000"
         self.busy_color = "#ff8000"
         self.plotting_color = "#d0ffd0"
-        self.color = self.idle_color
+        self.color = self.initial_color
         self.busy = False
         self.last_usb_status = ""
         self.last_event_text = ""
         self.service.update_connect_status()
 
     def __set_properties(self):
-        self.button_device_connect.SetBackgroundColour(wx.Colour(102, 255, 102))
+        self.button_device_connect.SetBackgroundColour(wx.Colour(128, 128, 128))
         self.button_device_connect.SetForegroundColour(wx.BLACK)
         self.button_device_connect.SetFont(
             wx.Font(
@@ -101,6 +102,10 @@ class RuidaPaControllerPanel(wx.ScrolledWindow):
         self.Layout()
 
     def update_text(self, text):
+        # Runs on the ruida-pa event worker thread. Only mutate the
+        # lock-guarded state here: wxPython widgets are not thread-safe, so
+        # the button repaint is deferred to update_text_gui() on the main
+        # thread (via the ruida_pa_controller_update signal).
         with self._buffer_lock:
             if isinstance(text, str):
                 if text == self.last_event_text:
@@ -109,38 +114,32 @@ class RuidaPaControllerPanel(wx.ScrolledWindow):
                 self._buffer += f"{text}\n"
                 _txt = text.strip()
                 _lower = _txt.lower()
-                _color_change = False
                 # Note: "disconnected" must be checked before "connected",
                 # since the former textually contains the latter.
                 if "disconnected" in _lower:
                     self.busy = False
                     self.color = self.disconnected_color
-                    _color_change = True
                 elif "moving" in _lower:
                     self.busy = True
                     self.color = self.moving_color
-                    _color_change = True
                 elif "busy" in _lower:
                     self.busy = True
                     self.color = self.busy_color
-                    _color_change = True
                 elif "plotting" in _lower:
                     self.color = self.plotting_color
-                    _color_change = True
                 elif "connected" in _lower or "idle" in _lower:
                     self.busy = False
                     self.color = self.idle_color
-                    _color_change = True
-                if _color_change:
-                    self.button_device_connect.SetBackgroundColour(self.color)
         self.context.signal("ruida_pa_controller_update")
 
     @signal_listener("ruida_pa_controller_update")
     def update_text_gui(self, origin):
+        # Main thread (kernel signal dispatch): safe to touch wx widgets.
         with self._buffer_lock:
             buffer = self._buffer
             self._buffer = ""
         self.text_usb_log.AppendText(buffer)
+        self.button_device_connect.SetBackgroundColour(self.color)
 
     def set_button_connected(self):
         self.button_device_connect.SetBackgroundColour(self.color)
@@ -153,6 +152,16 @@ class RuidaPaControllerPanel(wx.ScrolledWindow):
 
     def set_button_disconnected(self):
         self.color = self.disconnected_color
+        self.button_device_connect.SetBackgroundColour(self.color)
+        self.button_device_connect.SetBitmap(
+            icons8_disconnected.GetBitmap(
+                use_theme=False, resize=get_default_icon_size(self.context)
+            )
+        )
+        self.button_device_connect.Enable()
+
+    def set_button_initial(self):
+        self.color = self.initial_color
         self.button_device_connect.SetBackgroundColour(self.color)
         self.button_device_connect.SetBitmap(
             icons8_disconnected.GetBitmap(
@@ -181,27 +190,24 @@ class RuidaPaControllerPanel(wx.ScrolledWindow):
             transport = getattr(adapter, "transport_type", None)
             if transport:
                 status = f"{status} ({str(transport).upper()})"
-        if _s in ["Connecting", "Connected", "Disconnected"]:
+        if _s in ["Connecting", "Connected", "Disconnected", "Disabled"]:
             self.button_device_connect.SetLabel(_(status))
-        if self.service.connected:
+        if _s == "Disabled":
+            self.set_button_initial()
+        elif self.service.connected:
             self.set_button_connected()
         else:
             self.set_button_disconnected()
 
     def on_button_start_connection(self, event):  # wxGlade: Controller.<event_handler>
-        connected = self.service.connected
-        if self.service.is_connecting:
-            self.service.abort_connect()
-            self.service.set_disable_connect(False)
+        if self.service.is_busy:
+            self.update_text(
+                _("Job in progress. Abort the job or wait for it to complete.")
+            )
             return
-
-        if connected:
+        if self.service.driver_exists:
             self.service("disconnect\n")
-            self.service.abort_connect()
-            self.service.set_disable_connect(False)
         else:
-            self.service.set_disable_connect(False)
-            self.service.abort_connect()
             self.service("connect\n")
 
     def pane_show(self):

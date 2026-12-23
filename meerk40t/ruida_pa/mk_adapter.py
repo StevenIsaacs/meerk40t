@@ -95,6 +95,9 @@ class MKAdapter:
         self._lock = threading.Lock()
         self._current_layer = 0
         self._listener_stop = False
+        # Set during teardown so status events emitted by the driver's
+        # disconnect() cannot repaint a stale connection state.
+        self._tearing_down = False
 
         # Status/error/reply callbacks are delivered by RPyC (and, in direct
         # mode, by the driver) from more than one thread and can arrive out of
@@ -356,6 +359,7 @@ class MKAdapter:
         symmetric.
         """
         self.close()
+        self._tearing_down = False
         self._driver = self._make_driver()
         self._start_event_worker()
         self._register_listeners()
@@ -366,6 +370,7 @@ class MKAdapter:
 
     def start(self):
         """Start the connection using current service settings."""
+        self._tearing_down = False
         if self._driver is None:
             return self.open()
         self._start_event_worker()
@@ -380,6 +385,7 @@ class MKAdapter:
         self.connected = False
 
     def close(self):
+        self._tearing_down = True
         # Stop the RPyC event loop before closing the driver so the poll
         # thread exits cleanly instead of trying to access a closed socket.
         self._listener_stop = True
@@ -553,12 +559,20 @@ class MKAdapter:
         label = self._interface_label(status)
         return f"Connected ({label})" if label else "Connected"
 
+    @property
+    def driver_exists(self):
+        """True when the underlying driver object has been constructed."""
+        return self._driver is not None
+
     def connected_status(self):
         """Return the ``pipe;usb_status`` text for the current state.
 
-        Includes the connected interface (e.g. ``Connected (UDP)``) when it is
-        known, and ``Disconnected`` otherwise.
+        ``Disabled`` when the driver has not been constructed, the connected
+        interface when known (e.g. ``Connected (UDP)``), and ``Disconnected``
+        when the driver exists but no connection is active.
         """
+        if self._driver is None:
+            return "Disabled"
         return self._connected_label() if self.connected else "Disconnected"
 
     def _emit_connected(self, status=None):
@@ -583,6 +597,11 @@ class MKAdapter:
         return status
 
     def _handle_status_event(self, name):
+        if self._tearing_down:
+            # Teardown in progress: the driver emits its terminal status
+            # events synchronously during disconnect(); ignore them so the
+            # controller does not repaint a stale connection state.
+            return
         if name is None:
             return
         service = self.service

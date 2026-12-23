@@ -126,6 +126,16 @@ class StrictDriver:
         self.order.append("close")
 
 
+class FakeStatusDriver:
+    """Minimal driver stand-in exposing an empty ``current_status`` snapshot.
+
+    Sufficient for status tests that only need ``_driver`` to exist (e.g.
+    ``driver_exists`` / ``connected_status()`` assertions).
+    """
+
+    current_status = {}
+
+
 class RecordingDriver:
     """Records coordinate-bearing calls made through the adapter."""
 
@@ -351,6 +361,7 @@ class TestMockAdapter(unittest.TestCase):
         self.assertEqual(first.order.count("connect"), 2)
 
     def test_11_status_words_emitted(self):
+        self.adapter._driver = FakeStatusDriver()
         self.adapter._handle_status_event("TRANSPORT_UDP")
         self.adapter._handle_status_event("CONNECTED")
         self.assertTrue(self.adapter.connected)
@@ -368,6 +379,7 @@ class TestMockAdapter(unittest.TestCase):
         self.assertIn(("pipe;usb_status", "Connected (UDP)"), self.service.signals)
 
     def test_12_transport_event_sets_interface(self):
+        self.adapter._driver = FakeStatusDriver()
         self.adapter._handle_status_event("TRANSPORT_USB")
         # Transport events set the interface type but do NOT indicate a
         # connection is active — connected status remains "Disconnected"
@@ -378,6 +390,7 @@ class TestMockAdapter(unittest.TestCase):
 
     def test_12_transport_event_followed_by_connected(self):
         """A transport event sets the interface; CONNECTED then shows it."""
+        self.adapter._driver = FakeStatusDriver()
         self.adapter._handle_status_event("TRANSPORT_USB")
         self.assertFalse(self.adapter.connected)
         self.adapter._handle_status_event("CONNECTED")
@@ -398,6 +411,26 @@ class TestMockAdapter(unittest.TestCase):
         self.assertEqual(self.adapter._interface_label(), "UNKNOWN")
         self.service.connection_mode = "usb"
         self.assertEqual(self.adapter._interface_label(), "UNKNOWN")
+
+    def test_13_disabled_initial_state(self):
+        # No driver constructed → "Disabled"; once constructed → "Disconnected".
+        self.assertFalse(self.adapter.driver_exists)
+        self.assertEqual(self.adapter.connected_status(), "Disabled")
+        self.adapter._driver = FakeStatusDriver()
+        self.assertTrue(self.adapter.driver_exists)
+        self.assertEqual(self.adapter.connected_status(), "Disconnected")
+
+    def test_14_tearing_down_suppresses_status(self):
+        # Teardown suppresses the driver's terminal DISCONNECTED event so a
+        # stale "Disconnected" status cannot repaint the controller state.
+        self.adapter._driver = FakeStatusDriver()
+        self.adapter._handle_status_event("CONNECTED")
+        self.assertTrue(self.adapter.connected)
+        self.adapter._tearing_down = True
+        self.adapter._handle_status_event("DISCONNECTED")
+        self.assertTrue(self.adapter.connected)
+        self.assertNotIn(("ruida_pa/events", "Disconnected"), self.service.messages)
+        self.assertNotIn(("pipe;usb_status", "Disconnected"), self.service.signals)
 
     def test_06_pierce_and_add_delay(self):
         self.adapter.write_header([])
@@ -636,7 +669,7 @@ class TestDevice(unittest.TestCase):
 
 
 class TestConnectionDriverLifecycle(unittest.TestCase):
-    """`reconnect` rebuilds the driver; `connect` reuses the existing one."""
+    """`reconnect` rebuilds the driver; `disconnect` tears it down."""
 
     def _boot(self):
         kernel = bootstrap.bootstrap(plugins=[self._ruida_pa_plugin()])
@@ -665,7 +698,7 @@ class TestConnectionDriverLifecycle(unittest.TestCase):
         finally:
             kernel()
 
-    def test_connect_reuses_driver(self):
+    def test_disconnect_tears_down_driver(self):
         kernel, device = self._boot()
         try:
             drivers = []
@@ -678,19 +711,29 @@ class TestConnectionDriverLifecycle(unittest.TestCase):
             device.driver.adapter._make_driver = factory
             device("connect\n")
             first = device.driver.adapter._driver
+            self.assertTrue(device.driver.adapter.driver_exists)
             device("disconnect\n")
+            self.assertIsNone(device.driver.adapter._driver)
+            self.assertFalse(device.driver.adapter.driver_exists)
+            self.assertEqual(device.driver.adapter.connected_status(), "Disabled")
             device("connect\n")
-            self.assertIs(device.driver.adapter._driver, first)
-            self.assertEqual(len(drivers), 1)
-            self.assertEqual(first.order.count("connect"), 2)
+            second = device.driver.adapter._driver
+            self.assertIsNot(first, second)
+            self.assertEqual(len(drivers), 2)
+            self.assertIn("disconnect", first.order)
+            self.assertIn("close", first.order)
         finally:
             kernel()
 
     def test_connected_status_reflects_device_state(self):
         kernel, device = self._boot()
         try:
+            # Fresh device: no driver constructed yet → "Disabled".
+            self.assertFalse(device.driver.adapter.driver_exists)
+            self.assertEqual(device.driver.adapter.connected_status(), "Disabled")
             # The real device exposes `connected` as a read-only property;
             # the status handler must not assign to it (that raised before).
+            device.driver.adapter._driver = FakeStatusDriver()
             device.driver.adapter._handle_status_event("TRANSPORT_UDP")
             device.driver.adapter._handle_status_event("CONNECTED")
             self.assertTrue(device.connected)
@@ -831,13 +874,15 @@ class TestControllerPanel(unittest.TestCase):
                 )
 
             panel = RuidaPaControllerPanel(frame, wx.ID_ANY, context=device)
-            self.assertEqual(panel.color, panel.idle_color)
+            self.assertEqual(panel.color, panel.initial_color)
 
             panel.set_button_disconnected()
             self.assertEqual(bg_hex(), panel.disconnected_color.upper())
 
             device.driver.adapter.connected = True
             panel.update_text("Connected")
+            self.assertEqual(panel.color, panel.idle_color)
+            panel.update_text_gui(None)
             self.assertEqual(bg_hex(), panel.idle_color.upper())
             panel.on_usb_update(device.path, "Connected")
             self.assertEqual(panel.button_device_connect.GetLabel(), "Connected")
@@ -845,13 +890,14 @@ class TestControllerPanel(unittest.TestCase):
 
             panel.update_text("Busy")
             self.assertTrue(panel.busy)
-            self.assertEqual(bg_hex(), panel.busy_color.upper())
+            self.assertEqual(panel.color, panel.busy_color)
             panel.update_text("Plotting")
-            self.assertEqual(bg_hex(), panel.plotting_color.upper())
+            self.assertEqual(panel.color, panel.plotting_color)
             panel.update_text("Idle")
             self.assertFalse(panel.busy)
-            self.assertEqual(bg_hex(), panel.idle_color.upper())
+            self.assertEqual(panel.color, panel.idle_color)
             panel.update_text_gui(None)
+            self.assertEqual(bg_hex(), panel.idle_color.upper())
             log = panel.text_usb_log.GetValue()
             self.assertIn("Busy", log)
             self.assertIn("Idle", log)
@@ -867,6 +913,93 @@ class TestControllerPanel(unittest.TestCase):
             panel.on_usb_update(device.path, "Connected (UDP)")
             self.assertEqual(panel.button_device_connect.GetLabel(), "Connected (UDP)")
             self.assertEqual(bg_hex(), panel.idle_color.upper())
+
+            panel.set_button_initial()
+            self.assertEqual(bg_hex(), panel.initial_color.upper())
+
+            panel.on_usb_update(device.path, "Disabled")
+            self.assertEqual(panel.button_device_connect.GetLabel(), "Disabled")
+            self.assertEqual(bg_hex(), panel.initial_color.upper())
+
+            frame.Destroy()
+            app.Destroy()
+        finally:
+            kernel()
+
+    def test_button_busy_guard(self):
+        import wx
+
+        from meerk40t.ruida_pa.gui.ruidapacontroller import RuidaPaControllerPanel
+
+        kernel = bootstrap.bootstrap(plugins=[self._ruida_pa_plugin()])
+        try:
+            kernel.console("service device start -i ruida_pa 0\n")
+            device = kernel.root.device
+            app = wx.App(False)
+            frame = wx.Frame(None)
+            panel = RuidaPaControllerPanel(frame, wx.ID_ANY, context=device)
+
+            device.driver.adapter.job_running = True
+            panel.on_button_start_connection(None)
+            panel.update_text_gui(None)
+            self.assertIn(
+                "Job in progress. Abort the job or wait for it to complete.",
+                panel.text_usb_log.GetValue(),
+            )
+            # The ignored press must not construct a driver or change state.
+            self.assertFalse(device.driver.adapter.driver_exists)
+            self.assertIsNone(device.driver.adapter._driver)
+
+            frame.Destroy()
+            app.Destroy()
+        finally:
+            kernel()
+
+    def test_button_press_round_trip(self):
+        import wx
+
+        from meerk40t.ruida_pa.gui.ruidapacontroller import RuidaPaControllerPanel
+
+        kernel = bootstrap.bootstrap(plugins=[self._ruida_pa_plugin()])
+        try:
+            kernel.console("service device start -i ruida_pa 0\n")
+            device = kernel.root.device
+            app = wx.App(False)
+            frame = wx.Frame(None)
+
+            def bg_hex():
+                return (
+                    panel.button_device_connect.GetBackgroundColour()
+                    .GetAsString(wx.C2S_HTML_SYNTAX)
+                    .upper()
+                )
+
+            drivers = []
+
+            def factory():
+                strict = StrictDriver()
+                drivers.append(strict)
+                return strict
+
+            device.driver.adapter._make_driver = factory
+            panel = RuidaPaControllerPanel(frame, wx.ID_ANY, context=device)
+            # Attach the status listener the way the real window does.
+            kernel.listen("pipe;usb_status", panel.on_usb_update, panel)
+            kernel.process_queue()
+
+            # First press: no driver exists → connect constructs one.
+            panel.on_button_start_connection(None)
+            kernel.process_queue()
+            self.assertTrue(device.driver.adapter.driver_exists)
+            self.assertEqual(len(drivers), 1)
+
+            # Second press: driver exists → teardown back to the initial state.
+            panel.on_button_start_connection(None)
+            kernel.process_queue()
+            self.assertFalse(device.driver.adapter.driver_exists)
+            self.assertIsNone(device.driver.adapter._driver)
+            self.assertEqual(panel.button_device_connect.GetLabel(), "Disabled")
+            self.assertEqual(bg_hex(), panel.initial_color.upper())
 
             frame.Destroy()
             app.Destroy()

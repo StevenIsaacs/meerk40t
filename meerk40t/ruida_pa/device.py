@@ -340,7 +340,8 @@ class RuidaPADevice(Service, Status):
             help=_("Disconnects from the device."),
         )
         def device_disconnect(command, channel, _, data=None, **kwargs):
-            self.driver.adapter.stop()
+            self.driver.adapter.close()
+            self.update_connect_status()
             channel(_("Disconnected."))
 
         @self.console_command(("estop", "abort"), help=_("Abort Job"))
@@ -484,6 +485,11 @@ class RuidaPADevice(Service, Status):
     def connected(self):
         adapter = getattr(self, "driver", None)
         return adapter.adapter.connected if adapter else False
+
+    @property
+    def driver_exists(self):
+        adapter = getattr(self, "driver", None)
+        return bool(adapter and adapter.adapter.driver_exists)
 
     @property
     def is_connecting(self):
